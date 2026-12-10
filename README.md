@@ -130,8 +130,9 @@ AI-Desktop-Guard\
 ├─ config.json              期望国家/时区/区域、代理地址、启动参数
 ├─ launcher.cmd             命令行菜单（后备）
 ├─ bin\                     命令行快捷入口（后备，不占桌面）
-├─ logs\guard.jsonl         审计日志
-└─ state\
+├─ docs\macos.md            macOS 移植说明（现版本不支持 macOS）
+├─ logs\guard.jsonl         审计日志（运行时生成，不提交）
+└─ state\                   运行时状态，不提交
    ├─ state.json            可信 IP、上次版本
    ├─ system-backup.json    系统设置原始备份
    └─ probe-cache.json      界面用的探测缓存（45 秒）
