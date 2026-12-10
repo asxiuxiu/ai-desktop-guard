@@ -1,0 +1,1474 @@
+﻿#requires -Version 5.1
+[CmdletBinding()]
+param(
+    [ValidateSet('menu', 'launch', 'doctor', 'status', 'align', 'restore', 'lock-install', 'lock-remove', 'trust-ip', 'logs', 'install-shortcuts', 'open-config')]
+    [string]$Action = 'menu',
+
+    [ValidateSet('claude', 'codex')]
+    [string]$App,
+
+    [switch]$AcceptNewIp,
+    [switch]$AllowSystemMismatch,
+    [switch]$NonInteractive,
+    [switch]$PauseOnExit,
+    [switch]$Force,
+    [switch]$CloseRunning,
+    [string]$StatusFile,
+    [int]$MaxAge = 0
+)
+
+$ErrorActionPreference = 'Stop'
+
+$ScriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$ConfigPath = Join-Path $ScriptRoot 'config.json'
+$StateDir = Join-Path $ScriptRoot 'state'
+$LogDir = Join-Path $ScriptRoot 'logs'
+$StatePath = Join-Path $StateDir 'state.json'
+$BackupPath = Join-Path $StateDir 'system-backup.json'
+$LogPath = Join-Path $LogDir 'guard.jsonl'
+$Curl = Join-Path $env:SystemRoot 'System32\curl.exe'
+$script:Config = $null
+
+try {
+    [Console]::OutputEncoding = [Text.Encoding]::UTF8
+    $OutputEncoding = [Text.Encoding]::UTF8
+} catch { }
+
+try {
+    $Host.UI.RawUI.WindowTitle = 'AI 环境守卫 - Claude / Codex'
+} catch { }
+
+# ---------------------------------------------------------------------------
+# 基础输出
+# ---------------------------------------------------------------------------
+
+function Show-Banner {
+    try { Clear-Host } catch { }
+    Write-Host '============================================================' -ForegroundColor DarkCyan
+    Write-Host '  AI 环境守卫  ·  Claude / Codex 桌面端' -ForegroundColor Cyan
+    Write-Host '  IP 锁定 · DNS 校验 · 时区对齐 · WebRTC 防泄漏 · 审计' -ForegroundColor DarkGray
+    Write-Host '============================================================' -ForegroundColor DarkCyan
+    Write-Host ''
+}
+
+function Write-Section {
+    param([string]$Text)
+    Write-Host ''
+    Write-Host ("== {0} ==" -f $Text) -ForegroundColor Cyan
+}
+
+function Write-CheckLine {
+    param([string]$Status, [string]$Name, [string]$Detail)
+    $color = switch ($Status) {
+        'PASS' { 'Green' }
+        'WARN' { 'Yellow' }
+        'FAIL' { 'Red' }
+        default { 'DarkGray' }
+    }
+    Write-Host ("  [{0}] {1}" -f $Status, $Name) -ForegroundColor $color
+    if ($Detail) {
+        Write-Host ("        {0}" -f $Detail) -ForegroundColor DarkGray
+    }
+}
+
+function Write-Preflight {
+    param($Result)
+    foreach ($c in $Result.Checks) {
+        Write-CheckLine -Status $c.Status -Name $c.Name -Detail $c.Detail
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 配置 / 状态 / 日志
+# ---------------------------------------------------------------------------
+
+function Initialize-Dirs {
+    foreach ($d in @($StateDir, $LogDir)) {
+        if (-not (Test-Path $d)) {
+            New-Item -ItemType Directory -Force -Path $d | Out-Null
+        }
+    }
+}
+
+function Get-Config {
+    if (-not (Test-Path $ConfigPath)) {
+        throw "配置文件不存在：$ConfigPath"
+    }
+    $raw = [IO.File]::ReadAllText($ConfigPath, [Text.Encoding]::UTF8)
+    return ($raw | ConvertFrom-Json)
+}
+
+function Get-State {
+    $state = @{
+        trustedIps   = @{}
+        lastVersions = @{}
+    }
+    if (Test-Path $StatePath) {
+        try {
+            $obj = [IO.File]::ReadAllText($StatePath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            if ($obj.trustedIps) {
+                foreach ($p in $obj.trustedIps.PSObject.Properties) {
+                    $state.trustedIps[$p.Name] = $p.Value
+                }
+            }
+            if ($obj.lastVersions) {
+                foreach ($p in $obj.lastVersions.PSObject.Properties) {
+                    $state.lastVersions[$p.Name] = $p.Value
+                }
+            }
+        } catch { }
+    }
+    return $state
+}
+
+function Save-State {
+    param($State)
+    $json = $State | ConvertTo-Json -Depth 10
+    [IO.File]::WriteAllText($StatePath, $json, (New-Object Text.UTF8Encoding $false))
+}
+
+function Write-Log {
+    param([string]$Event, [hashtable]$Data)
+    try {
+        $entry = [ordered]@{
+            ts    = (Get-Date).ToString('o')
+            event = $Event
+        }
+        if ($Data) {
+            foreach ($k in $Data.Keys) {
+                $entry[$k] = $Data[$k]
+            }
+        }
+        $line = $entry | ConvertTo-Json -Compress -Depth 8
+        [IO.File]::AppendAllText($LogPath, $line + "`n", (New-Object Text.UTF8Encoding $false))
+    } catch { }
+}
+
+# ---------------------------------------------------------------------------
+# 通用检测
+# ---------------------------------------------------------------------------
+
+function Test-TcpPort {
+    param(
+        [string]$HostName,
+        [int]$Port,
+        [int]$TimeoutMs = 1500
+    )
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $iar = $client.BeginConnect($HostName, $Port, $null, $null)
+        if (-not $iar.AsyncWaitHandle.WaitOne($TimeoutMs)) {
+            return $false
+        }
+        $client.EndConnect($iar)
+        return $true
+    } catch {
+        return $false
+    } finally {
+        $client.Close()
+    }
+}
+
+function Test-Admin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($id)
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Invoke-Elevated {
+    param([string]$ActionName)
+    if ($NonInteractive) {
+        Write-Host '需要管理员权限，但当前是非交互模式。' -ForegroundColor Red
+        return 5
+    }
+    $argLine = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Action {1} -NonInteractive' -f $PSCommandPath, $ActionName
+    try {
+        $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argLine -Verb RunAs -Wait -PassThru
+        return $p.ExitCode
+    } catch {
+        Write-Host ("无法提权：{0}" -f $_.Exception.Message) -ForegroundColor Red
+        return 5
+    }
+}
+
+function Invoke-CurlText {
+    param(
+        [string]$Url,
+        [string]$Proxy,
+        [switch]$Direct,
+        [switch]$Follow,
+        [switch]$HeadersOnly,
+        [int]$TimeoutSec = 25
+    )
+    if (-not (Test-Path $script:Curl)) {
+        throw "curl.exe 不存在：$script:Curl"
+    }
+    $curlArgs = @('-sS', '--max-time', "$TimeoutSec")
+    if ($Follow) { $curlArgs += '-L' }
+    if ($HeadersOnly) { $curlArgs += '-I' }
+    if ($Direct) {
+        $curlArgs += @('--noproxy', '*')
+    } else {
+        $curlArgs += @('--proxy', $Proxy)
+    }
+    $curlArgs += $Url
+    $out = & $script:Curl @curlArgs 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        return $null
+    }
+    if ($out -is [array]) {
+        return ($out -join "`n")
+    }
+    return [string]$out
+}
+
+function Get-IpInfo {
+    param([string]$Proxy, [switch]$Direct)
+
+    $raw = Invoke-CurlText -Url 'https://ipinfo.io/json' -Proxy $Proxy -Direct:$Direct
+    if ($raw) {
+        try {
+            $j = $raw | ConvertFrom-Json
+            if ($j.ip -and $j.country) {
+                return [pscustomobject]@{
+                    Ip          = $j.ip
+                    Country     = $j.country
+                    CountryName = $j.country
+                    City        = $j.city
+                    Region      = $j.region
+                    Timezone    = $j.timezone
+                    Org         = $j.org
+                    Source      = 'ipinfo'
+                }
+            }
+        } catch { }
+    }
+
+    $raw = Invoke-CurlText -Url 'https://ipwho.is/' -Proxy $Proxy -Direct:$Direct
+    if ($raw) {
+        try {
+            $j = $raw | ConvertFrom-Json
+            if ($j.success -and $j.ip) {
+                return [pscustomobject]@{
+                    Ip          = $j.ip
+                    Country     = $j.country_code
+                    CountryName = $j.country
+                    City        = $j.city
+                    Region      = $j.region
+                    Timezone    = $j.timezone.id
+                    Org         = $j.connection.isp
+                    Source      = 'ipwho'
+                }
+            }
+        } catch { }
+    }
+
+    $raw = Invoke-CurlText -Url 'https://ipapi.co/json/' -Proxy $Proxy -Direct:$Direct
+    if ($raw) {
+        try {
+            $j = $raw | ConvertFrom-Json
+            if ($j.ip) {
+                return [pscustomobject]@{
+                    Ip          = $j.ip
+                    Country     = $j.country_code
+                    CountryName = $j.country_name
+                    City        = $j.city
+                    Region      = $j.region
+                    Timezone    = $j.timezone
+                    Org         = $j.org
+                    Source      = 'ipapi'
+                }
+            }
+        } catch { }
+    }
+
+    return $null
+}
+
+function Get-FraudInfo {
+    param([string]$Ip, [string]$Proxy)
+    $result = [pscustomobject]@{
+        Score     = $null
+        Hosting   = $null
+        ProxyFlag = $null
+        Isp       = $null
+    }
+
+    $html = Invoke-CurlText -Url ("https://scamalytics.com/ip/{0}" -f $Ip) -Proxy $Proxy
+    if ($html -and $html -match 'Fraud Score:\s*(\d+)') {
+        $result.Score = [int]$Matches[1]
+    }
+
+    $raw = Invoke-CurlText -Url ("http://ip-api.com/json/{0}?fields=status,countryCode,proxy,hosting,isp,org" -f $Ip) -Proxy $Proxy
+    if ($raw) {
+        try {
+            $j = $raw | ConvertFrom-Json
+            if ($j.status -eq 'success') {
+                $result.Hosting = [bool]$j.hosting
+                $result.ProxyFlag = [bool]$j.proxy
+                $result.Isp = $j.isp
+            }
+        } catch { }
+    }
+
+    return $result
+}
+
+function Get-DnsInfo {
+    param([string]$Proxy)
+    $raw = Invoke-CurlText -Url 'https://edns.ip-api.com/json' -Proxy $Proxy -Follow
+    if (-not $raw) { return $null }
+    try {
+        $j = $raw | ConvertFrom-Json
+        if ($j.dns) {
+            return [pscustomobject]@{
+                Ip  = $j.dns.ip
+                Geo = $j.dns.geo
+            }
+        }
+    } catch { }
+    return $null
+}
+
+function Get-ClockSkew {
+    param([string]$Proxy)
+    $headers = Invoke-CurlText -Url 'https://ipinfo.io/json' -Proxy $Proxy -HeadersOnly
+    if (-not $headers) { return $null }
+    $line = ($headers -split "`r?`n" | Where-Object { $_ -match '^Date:' } | Select-Object -First 1)
+    if (-not $line) { return $null }
+    $value = ($line -replace '^Date:\s*', '').Trim()
+    try {
+        $server = [DateTimeOffset]::Parse($value, [Globalization.CultureInfo]::InvariantCulture)
+        return [int][math]::Round(($server - [DateTimeOffset]::UtcNow).TotalSeconds)
+    } catch {
+        return $null
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 桌面应用
+# ---------------------------------------------------------------------------
+
+function Get-AppInfo {
+    param([string]$AppKey)
+    $cfg = $script:Config.apps.$AppKey
+    if (-not $cfg) {
+        throw "未知应用：$AppKey"
+    }
+
+    $packages = @(Get-AppxPackage -Name $cfg.packageName -ErrorAction SilentlyContinue | Sort-Object Version -Descending)
+    $pkg = $packages | Select-Object -First 1
+    if (-not $pkg) {
+        throw "未找到已安装的 $($cfg.displayName)（包名 $($cfg.packageName)）"
+    }
+
+    $exe = Join-Path $pkg.InstallLocation $cfg.exeRelative
+    if (-not (Test-Path $exe)) {
+        throw "应用主程序不存在：$exe"
+    }
+
+    $appId = $cfg.appId
+    if (-not $appId) {
+        $startApp = Get-StartApps | Where-Object { $_.Name -eq $cfg.displayName } | Select-Object -First 1
+        if ($startApp) { $appId = $startApp.AppID }
+    }
+    if (-not $appId) {
+        throw "无法解析 $($cfg.displayName) 的 AppID，请检查 config.json"
+    }
+
+    return [pscustomobject]@{
+        Key         = $AppKey
+        DisplayName = $cfg.displayName
+        PackageName = $cfg.packageName
+        Package     = $pkg
+        Version     = $pkg.Version.ToString()
+        AppId       = $appId
+        ProcessName = $cfg.processName
+        ExePath     = $exe
+    }
+}
+
+function Get-AppProcesses {
+    param($AppInfo)
+    $pkgToken = "\WindowsApps\$($AppInfo.PackageName)_"
+    $exeName = "$($AppInfo.ProcessName).exe"
+    $result = @()
+    foreach ($p in @(Get-Process -Name $AppInfo.ProcessName -ErrorAction SilentlyContinue)) {
+        try {
+            $path = $p.Path
+            if ($path -and $path -like "*$pkgToken*" -and $path -like "*\$exeName") {
+                $result += $p
+            }
+        } catch { }
+    }
+    return $result
+}
+
+function Close-App {
+    param($AppInfo)
+    $procs = @(Get-AppProcesses $AppInfo)
+    if ($procs.Count -eq 0) { return $true }
+
+    $main = @($procs | Where-Object { $_.MainWindowHandle -ne 0 })
+    foreach ($p in $main) {
+        try { [void]$p.CloseMainWindow() } catch { }
+    }
+
+    Start-Sleep -Seconds 4
+    foreach ($p in @(Get-AppProcesses $AppInfo)) {
+        try { & taskkill.exe /PID $p.Id /T /F 2>$null | Out-Null } catch { }
+    }
+
+    if ($AppInfo.Key -eq 'codex') {
+        $backend = @(Get-Process -Name 'codex' -ErrorAction SilentlyContinue | Where-Object {
+            try {
+                $path = $_.Path
+                $path -like '*\AppData\Local\OpenAI\Codex\bin\*' -or $path -like '*\WindowsApps\OpenAI.Codex_*\app\resources\codex.exe'
+            } catch { $false }
+        })
+        foreach ($p in $backend) {
+            try { & taskkill.exe /PID $p.Id /T /F 2>$null | Out-Null } catch { }
+        }
+    }
+
+    Start-Sleep -Seconds 2
+    return (@(Get-AppProcesses $AppInfo).Count -eq 0)
+}
+
+function Initialize-Activator {
+    if ('AIGuard.AppActivator' -as [type]) { return }
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+namespace AIGuard {
+    [ComImport, Guid("2e941141-7f97-4756-ba1d-9decde894a3d"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IApplicationActivationManager {
+        [PreserveSig] int ActivateApplication([In] string appUserModelId, [In] string arguments, [In] ActivateOptions options, [Out] out uint processId);
+        [PreserveSig] int ActivateForFile([In] string appUserModelId, [In] object itemArray, [In] string verb, [Out] out uint processId);
+        [PreserveSig] int ActivateForProtocol([In] string appUserModelId, [In] object itemArray, [Out] out uint processId);
+    }
+
+    public enum ActivateOptions { None = 0, DesignMode = 1, NoErrorUI = 2, NoSplashScreen = 4 }
+
+    [ComImport, Guid("45BA127D-10A8-46EA-8AB7-56EA9078943C")]
+    public class ApplicationActivationManager { }
+
+    public static class AppActivator {
+        public static uint Activate(string appId, string args) {
+            var mgr = (IApplicationActivationManager)new ApplicationActivationManager();
+            uint procId;
+            int hr = mgr.ActivateApplication(appId, args, ActivateOptions.None, out procId);
+            Marshal.ThrowExceptionForHR(hr);
+            return procId;
+        }
+    }
+}
+"@
+}
+
+function Start-App {
+    param($AppInfo, [string]$ArgString)
+    Initialize-Activator
+    try {
+        $procId = [AIGuard.AppActivator]::Activate($AppInfo.AppId, $ArgString)
+        Write-Log 'activate' @{ app = $AppInfo.Key; pid = $procId; appId = $AppInfo.AppId }
+        return [uint32]$procId
+    } catch {
+        $message = $_.Exception.Message
+        Write-Host ("应用身份激活失败：{0}" -f $message) -ForegroundColor Yellow
+        Write-Host '尝试直接启动主程序（可能影响 MSIX 身份/登录状态）...' -ForegroundColor Yellow
+        $p = Start-Process -FilePath $AppInfo.ExePath -ArgumentList $ArgString -PassThru
+        Write-Log 'direct-launch' @{ app = $AppInfo.Key; pid = $p.Id; error = $message }
+        return [uint32]$p.Id
+    }
+}
+
+function Build-LaunchArguments {
+    $list = @(
+        ("--proxy-server=" + $script:Config.proxy.url),
+        '--proxy-bypass-list=localhost;127.0.0.1;::1'
+    )
+    foreach ($s in @($script:Config.launch.extraSwitches)) {
+        if ($s) { $list += [string]$s }
+    }
+    return ($list -join ' ')
+}
+
+# ---------------------------------------------------------------------------
+# 启动前体检
+# ---------------------------------------------------------------------------
+
+function Get-EnvironmentProbe {
+    param([int]$MaxAge = 0)
+
+    $cachePath = Join-Path $StateDir 'probe-cache.json'
+    if ($MaxAge -gt 0 -and (Test-Path $cachePath)) {
+        try {
+            $cached = [IO.File]::ReadAllText($cachePath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            if ($cached.At) {
+                $age = ((Get-Date) - [datetime]::Parse($cached.At)).TotalSeconds
+                if ($age -ge 0 -and $age -lt $MaxAge) {
+                    return [pscustomobject]@{
+                        ProxyOk = [bool]$cached.ProxyOk
+                        Ip      = $cached.Ip
+                        Fraud   = $cached.Fraud
+                        Dns     = $cached.Dns
+                        Skew    = $cached.Skew
+                        Direct  = $cached.Direct
+                        Cached  = $true
+                    }
+                }
+            }
+        } catch { }
+    }
+
+    $proxyUrl = $script:Config.proxy.url
+    $proxyUri = [Uri]$proxyUrl
+    $probe = [pscustomobject]@{
+        ProxyOk = Test-TcpPort -HostName $proxyUri.Host -Port $proxyUri.Port -TimeoutMs 1800
+        Ip      = $null
+        Fraud   = $null
+        Dns     = $null
+        Skew    = $null
+        Direct  = $null
+        Cached  = $false
+    }
+    if ($probe.ProxyOk) {
+        $probe.Ip = Get-IpInfo -Proxy $proxyUrl
+        if ($probe.Ip) {
+            $probe.Fraud = Get-FraudInfo -Ip $probe.Ip.Ip -Proxy $proxyUrl
+            $probe.Dns = Get-DnsInfo -Proxy $proxyUrl
+            $probe.Skew = Get-ClockSkew -Proxy $proxyUrl
+        }
+    }
+    $probe.Direct = Get-IpInfo -Direct
+
+    try {
+        $payload = [ordered]@{
+            At      = (Get-Date).ToString('o')
+            ProxyOk = $probe.ProxyOk
+            Ip      = $probe.Ip
+            Fraud   = $probe.Fraud
+            Dns     = $probe.Dns
+            Skew    = $probe.Skew
+            Direct  = $probe.Direct
+        }
+        [IO.File]::WriteAllText($cachePath, ($payload | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding $false))
+    } catch { }
+
+    return $probe
+}
+
+function Invoke-Preflight {
+    param($AppInfo, [switch]$Doctor, $Probe)
+
+    $checks = New-Object System.Collections.ArrayList
+    $proxyUrl = $script:Config.proxy.url
+    $proxyUri = [Uri]$proxyUrl
+    if ($null -ne $Probe) {
+        $proxyOk = [bool]$Probe.ProxyOk
+    } else {
+        $proxyOk = Test-TcpPort -HostName $proxyUri.Host -Port $proxyUri.Port -TimeoutMs 1800
+    }
+
+    if ($proxyOk) {
+        [void]$checks.Add([pscustomobject]@{ Name = '代理端口'; Status = 'PASS'; Detail = ("{0}:{1} 可连接" -f $proxyUri.Host, $proxyUri.Port) })
+    } else {
+        [void]$checks.Add([pscustomobject]@{ Name = '代理端口'; Status = 'FAIL'; Detail = ("{0}:{1} 不可连接，请先启动代理客户端" -f $proxyUri.Host, $proxyUri.Port) })
+    }
+
+    $ip = $null
+    $fraud = $null
+    $dns = $null
+    $skew = $null
+
+    if ($proxyOk) {
+        if ($null -ne $Probe) {
+            $ip = $Probe.Ip
+            $fraud = $Probe.Fraud
+            $dns = $Probe.Dns
+            $skew = $Probe.Skew
+        } else {
+            $ip = Get-IpInfo -Proxy $proxyUrl
+        }
+        if ($ip) {
+            $countryOk = ($ip.Country -eq $script:Config.expected.country)
+            $tzOk = ($ip.Timezone -eq $script:Config.expected.timezone)
+            $detail = "{0} · {1}, {2} · {3} · {4}" -f $ip.Ip, $ip.City, $ip.Country, $ip.Timezone, $ip.Org
+            if ($countryOk -and $tzOk) {
+                [void]$checks.Add([pscustomobject]@{ Name = '出口 IP'; Status = 'PASS'; Detail = $detail })
+            } else {
+                [void]$checks.Add([pscustomobject]@{ Name = '出口 IP'; Status = 'FAIL'; Detail = ($detail + ("；要求 {0} / {1}" -f $script:Config.expected.country, $script:Config.expected.timezone)) })
+            }
+
+            if ($null -eq $Probe) { $fraud = Get-FraudInfo -Ip $ip.Ip -Proxy $proxyUrl }
+            if ($null -ne $fraud.Score) {
+                if ($fraud.Score -gt [int]$script:Config.ipPolicy.maxFraudScore) {
+                    [void]$checks.Add([pscustomobject]@{ Name = 'IP 信誉'; Status = 'FAIL'; Detail = ("Fraud Score {0}，超过阈值 {1}" -f $fraud.Score, $script:Config.ipPolicy.maxFraudScore) })
+                } else {
+                    [void]$checks.Add([pscustomobject]@{ Name = 'IP 信誉'; Status = 'PASS'; Detail = ("Fraud Score {0}/{1}" -f $fraud.Score, $script:Config.ipPolicy.maxFraudScore) })
+                }
+            } else {
+                [void]$checks.Add([pscustomobject]@{ Name = 'IP 信誉'; Status = 'WARN'; Detail = 'Scamalytics 未返回评分，已跳过' })
+            }
+
+            if ($fraud.Hosting -eq $true -and $script:Config.ipPolicy.warnOnHosting) {
+                [void]$checks.Add([pscustomobject]@{ Name = 'IP 类型'; Status = 'WARN'; Detail = ("ip-api 标记为 hosting/datacenter（{0}）" -f $fraud.Isp) })
+            } elseif ($fraud.ProxyFlag -eq $true -and $script:Config.ipPolicy.warnOnProxyFlag) {
+                [void]$checks.Add([pscustomobject]@{ Name = 'IP 类型'; Status = 'WARN'; Detail = ("ip-api 标记为 proxy/VPN（{0}）" -f $fraud.Isp) })
+            } else {
+                [void]$checks.Add([pscustomobject]@{ Name = 'IP 类型'; Status = 'PASS'; Detail = ("hosting={0} proxy={1}" -f $fraud.Hosting, $fraud.ProxyFlag) })
+            }
+        } else {
+            [void]$checks.Add([pscustomobject]@{ Name = '出口 IP'; Status = 'FAIL'; Detail = '无法通过代理读取出口 IP' })
+        }
+
+        if ($null -eq $Probe) { $dns = Get-DnsInfo -Proxy $proxyUrl }
+        if ($dns) {
+            $dnsOk = $dns.Geo -like ("*" + $script:Config.expected.countryName + "*")
+            if ($dnsOk) {
+                [void]$checks.Add([pscustomobject]@{ Name = 'DNS 出口'; Status = 'PASS'; Detail = ("{0} · {1}" -f $dns.Ip, $dns.Geo) })
+            } elseif ($script:Config.dns.requireCountryMatch) {
+                [void]$checks.Add([pscustomobject]@{ Name = 'DNS 出口'; Status = 'FAIL'; Detail = ("{0} · {1}；与出口国家不一致" -f $dns.Ip, $dns.Geo) })
+            } else {
+                [void]$checks.Add([pscustomobject]@{ Name = 'DNS 出口'; Status = 'WARN'; Detail = ("{0} · {1}" -f $dns.Ip, $dns.Geo) })
+            }
+        } else {
+            [void]$checks.Add([pscustomobject]@{ Name = 'DNS 出口'; Status = 'WARN'; Detail = 'DNS 泄露检测未返回结果' })
+        }
+
+        if ($null -eq $Probe) { $skew = Get-ClockSkew -Proxy $proxyUrl }
+        if ($null -ne $skew) {
+            if ([math]::Abs($skew) -gt [int]$script:Config.clock.maxSkewSeconds) {
+                [void]$checks.Add([pscustomobject]@{ Name = '时钟偏差'; Status = 'FAIL'; Detail = ("{0} 秒，超过 {1} 秒" -f $skew, $script:Config.clock.maxSkewSeconds) })
+            } else {
+                [void]$checks.Add([pscustomobject]@{ Name = '时钟偏差'; Status = 'PASS'; Detail = ("{0} 秒" -f $skew) })
+            }
+        } else {
+            [void]$checks.Add([pscustomobject]@{ Name = '时钟偏差'; Status = 'WARN'; Detail = '无法读取网络时间' })
+        }
+    } else {
+        [void]$checks.Add([pscustomobject]@{ Name = '出口 IP'; Status = 'FAIL'; Detail = '代理不可用，跳过网络检测' })
+        [void]$checks.Add([pscustomobject]@{ Name = 'DNS 出口'; Status = 'FAIL'; Detail = '代理不可用，跳过 DNS 检测' })
+        [void]$checks.Add([pscustomobject]@{ Name = '时钟偏差'; Status = 'FAIL'; Detail = '代理不可用，跳过时钟检测' })
+    }
+
+    $state = Get-State
+    $trusted = $state.trustedIps[$AppInfo.Key]
+    $ipChanged = $false
+    if ($ip) {
+        if ($trusted -and $trusted.ip -ne $ip.Ip) {
+            $ipChanged = $true
+            $detail = "上次 {0}，本次 {1}（{2}, {3}）" -f $trusted.ip, $ip.Ip, $ip.City, $ip.Country
+            if ($AcceptNewIp) {
+                [void]$checks.Add([pscustomobject]@{ Name = 'IP 锁定'; Status = 'WARN'; Detail = ($detail + '；已按 -AcceptNewIp 接受') })
+            } elseif ($NonInteractive) {
+                [void]$checks.Add([pscustomobject]@{ Name = 'IP 锁定'; Status = 'FAIL'; Detail = ($detail + '；非交互模式不会自动接受') })
+            } else {
+                [void]$checks.Add([pscustomobject]@{ Name = 'IP 锁定'; Status = 'WARN'; Detail = ($detail + '；启动前需确认') })
+            }
+        } elseif ($trusted) {
+            [void]$checks.Add([pscustomobject]@{ Name = 'IP 锁定'; Status = 'PASS'; Detail = ("与上次一致：{0}" -f $trusted.ip) })
+        } else {
+            [void]$checks.Add([pscustomobject]@{ Name = 'IP 锁定'; Status = 'INFO'; Detail = '首次运行，启动成功后记录当前 IP' })
+        }
+    }
+
+    $sysTz = (Get-TimeZone).Id
+    if ($sysTz -eq $script:Config.expected.windowsTimezone) {
+        [void]$checks.Add([pscustomobject]@{ Name = '系统时区'; Status = 'PASS'; Detail = $sysTz })
+    } else {
+        $detail = "当前 {0}，应为 {1}（桌面端读取系统时区）" -f $sysTz, $script:Config.expected.windowsTimezone
+        if ($script:Config.system.requireTimezoneMatch -and -not $AllowSystemMismatch) {
+            [void]$checks.Add([pscustomobject]@{ Name = '系统时区'; Status = 'FAIL'; Detail = ($detail + '；请先运行「系统对齐」') })
+        } else {
+            [void]$checks.Add([pscustomobject]@{ Name = '系统时区'; Status = 'WARN'; Detail = ($detail + '；已按兼容模式继续') })
+        }
+    }
+
+    $culture = (Get-Culture).Name
+    if ($culture -eq $script:Config.expected.locale) {
+        [void]$checks.Add([pscustomobject]@{ Name = '系统区域'; Status = 'PASS'; Detail = $culture })
+    } elseif ($script:Config.system.warnOnCultureMismatch) {
+        [void]$checks.Add([pscustomobject]@{ Name = '系统区域'; Status = 'WARN'; Detail = ("当前 {0}，建议 {1}；HTTP 语言已由启动参数对齐" -f $culture, $script:Config.expected.locale) })
+    }
+
+    $geoId = $null
+    try { $geoId = (Get-WinHomeLocation).GeoId } catch { }
+    if ($null -ne $geoId) {
+        if ($geoId -eq [int]$script:Config.expected.geoId) {
+            [void]$checks.Add([pscustomobject]@{ Name = '系统国家'; Status = 'PASS'; Detail = ("GeoId {0}" -f $geoId) })
+        } else {
+            [void]$checks.Add([pscustomobject]@{ Name = '系统国家'; Status = 'WARN'; Detail = ("当前 GeoId {0}，建议 {1}" -f $geoId, $script:Config.expected.geoId) })
+        }
+    }
+
+    $running = @(Get-AppProcesses $AppInfo)
+    if ($running.Count -gt 0) {
+        [void]$checks.Add([pscustomobject]@{ Name = '单实例'; Status = 'WARN'; Detail = ("检测到 {0} 个进程正在运行，启动前需关闭" -f $running.Count) })
+    } else {
+        [void]$checks.Add([pscustomobject]@{ Name = '单实例'; Status = 'PASS'; Detail = '未运行' })
+    }
+
+    $lastVersion = $state.lastVersions[$AppInfo.Key]
+    if ($lastVersion -and $lastVersion -ne $AppInfo.Version) {
+        [void]$checks.Add([pscustomobject]@{ Name = '应用版本'; Status = 'INFO'; Detail = ("{0} -> {1}" -f $lastVersion, $AppInfo.Version) })
+    } else {
+        [void]$checks.Add([pscustomobject]@{ Name = '应用版本'; Status = 'PASS'; Detail = $AppInfo.Version })
+    }
+
+    $rules = @()
+    try { $rules = @(Get-NetFirewallRule -DisplayName 'AI Guard - *' -ErrorAction SilentlyContinue) } catch { }
+    if ($rules.Count -gt 0) {
+        [void]$checks.Add([pscustomobject]@{ Name = '网络锁'; Status = 'INFO'; Detail = ("已安装 {0} 条规则（可选）" -f $rules.Count) })
+    } else {
+        [void]$checks.Add([pscustomobject]@{ Name = '网络锁'; Status = 'INFO'; Detail = '未安装（可选，严格模式建议安装）' })
+    }
+
+    if ($Doctor) {
+        if ($null -ne $Probe) { $direct = $Probe.Direct } else { $direct = Get-IpInfo -Direct }
+        if ($direct) {
+            [void]$checks.Add([pscustomobject]@{ Name = '直连出口'; Status = 'INFO'; Detail = ("{0} · {1} · {2}" -f $direct.Ip, $direct.Country, $direct.Org) })
+        }
+    }
+
+    return [pscustomobject]@{
+        Checks    = @($checks)
+        Ip        = $ip
+        Fraud     = $fraud
+        Dns       = $dns
+        Skew      = $skew
+        IpChanged = $ipChanged
+        Trusted   = $trusted
+        Running   = $running
+        Failures  = @($checks | Where-Object { $_.Status -eq 'FAIL' })
+        Warnings  = @($checks | Where-Object { $_.Status -eq 'WARN' })
+        AppVersion = $AppInfo.Version
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 启动
+# ---------------------------------------------------------------------------
+
+function Invoke-Launch {
+    param([string]$AppKey)
+    if (-not $AppKey) {
+        Write-Host '缺少 -App 参数（claude 或 codex）。' -ForegroundColor Red
+        return 2
+    }
+
+    $appInfo = $null
+    try {
+        $appInfo = Get-AppInfo -AppKey $AppKey
+    } catch {
+        Write-Host $_.Exception.Message -ForegroundColor Red
+        return 2
+    }
+
+    Show-Banner
+    Write-Host ("应用：{0}    版本：{1}" -f $appInfo.DisplayName, $appInfo.Version) -ForegroundColor White
+    Write-Host ("包：{0}" -f $appInfo.PackageName) -ForegroundColor DarkGray
+    Write-Host ''
+    Write-Host '正在执行启动前体检...' -ForegroundColor Cyan
+
+    $pre = Invoke-Preflight -AppInfo $appInfo
+    Write-Preflight -Result $pre
+    Write-Host ''
+
+    if ($pre.Failures.Count -gt 0) {
+        Write-Host ("体检未通过：{0} 项失败。已阻止启动。" -f $pre.Failures.Count) -ForegroundColor Red
+        $ipText = if ($pre.Ip) { $pre.Ip.Ip } else { '' }
+        Write-Log 'launch-blocked' @{ app = $AppKey; ip = $ipText; failures = @($pre.Failures | ForEach-Object { $_.Name }) }
+        return 2
+    }
+
+    if ($pre.Warnings.Count -gt 0) {
+        Write-Host ("有 {0} 项警告，请留意。" -f $pre.Warnings.Count) -ForegroundColor Yellow
+    }
+
+    if ($pre.IpChanged -and -not $AcceptNewIp) {
+        if ($NonInteractive) {
+            Write-Host '出口 IP 已变化，非交互模式拒绝启动。' -ForegroundColor Red
+            return 3
+        }
+        Write-Host ''
+        Write-Host '出口 IP 已变化。同账号频繁换 IP 是主要封号风险之一。' -ForegroundColor Yellow
+        Write-Host ("上次：{0}    本次：{1}（{2}, {3}）" -f $pre.Trusted.ip, $pre.Ip.Ip, $pre.Ip.City, $pre.Ip.Country) -ForegroundColor Yellow
+        $answer = Read-Host '确认这是你的固定节点，输入 TRUST 继续；直接回车中止'
+        if ($answer -ne 'TRUST') {
+            Write-Host '已中止。' -ForegroundColor Red
+            Write-Log 'launch-abort-ip' @{ app = $AppKey; old = $pre.Trusted.ip; new = $pre.Ip.Ip }
+            return 3
+        }
+    }
+
+    if ($pre.Running.Count -gt 0) {
+        $doClose = $false
+        if ($CloseRunning) {
+            Write-Host ("检测到 {0} 个 {1} 进程正在运行，按 -CloseRunning 关闭后重启。" -f $pre.Running.Count, $appInfo.DisplayName) -ForegroundColor Yellow
+            $doClose = $true
+        } elseif ($NonInteractive) {
+            Write-Host '应用正在运行，非交互模式拒绝启动。' -ForegroundColor Red
+            return 3
+        } else {
+            Write-Host ''
+            Write-Host ("检测到 {0} 个 {1} 进程正在运行。" -f $pre.Running.Count, $appInfo.DisplayName) -ForegroundColor Yellow
+            Write-Host '新启动不会把代理参数注入已运行的实例，必须关闭后重启。' -ForegroundColor Yellow
+            $answer = Read-Host '输入 1 关闭并重启；直接回车取消'
+            if ($answer -eq '1') {
+                $doClose = $true
+            } else {
+                Write-Host '已取消。' -ForegroundColor Yellow
+                return 3
+            }
+        }
+        Write-Host '正在关闭...' -ForegroundColor Cyan
+        $closed = Close-App -AppInfo $appInfo
+        if (-not $closed) {
+            Write-Host '无法完全关闭应用，请手动退出后重试。' -ForegroundColor Red
+            return 3
+        }
+        Start-Sleep -Seconds 1
+    }
+
+    $argString = Build-LaunchArguments
+    Write-Host ''
+    Write-Host '正在注入代理与隐私参数...' -ForegroundColor Cyan
+    Write-Host ("  --proxy-server={0}" -f $script:Config.proxy.url) -ForegroundColor DarkGray
+    Write-Host '  WebRTC=disable_non_proxied_udp / QUIC=off / 后台联网=off' -ForegroundColor DarkGray
+    Write-Host ''
+
+    try {
+        $procId = Start-App -AppInfo $appInfo -ArgString $argString
+    } catch {
+        Write-Host ("启动失败：{0}" -f $_.Exception.Message) -ForegroundColor Red
+        Write-Log 'launch-failed' @{ app = $AppKey; error = $_.Exception.Message }
+        return 4
+    }
+
+    $started = $false
+    for ($i = 0; $i -lt 12; $i++) {
+        Start-Sleep -Seconds 1
+        if (@(Get-AppProcesses -AppInfo $appInfo).Count -gt 0) {
+            $started = $true
+            break
+        }
+    }
+    if (-not $started) {
+        Write-Host '应用未在 12 秒内启动，请查看系统事件或手动启动确认。' -ForegroundColor Red
+        Write-Log 'launch-not-detected' @{ app = $AppKey; pid = $procId }
+        return 4
+    }
+
+    $state = Get-State
+    if ($pre.Ip) {
+        $state.trustedIps[$AppKey] = [pscustomobject]@{
+            ip        = $pre.Ip.Ip
+            country   = $pre.Ip.Country
+            timezone  = $pre.Ip.Timezone
+            trustedAt = (Get-Date).ToString('o')
+        }
+    }
+    $state.lastVersions[$AppKey] = $appInfo.Version
+    Save-State -State $state
+
+    $ipValue = if ($pre.Ip) { $pre.Ip.Ip } else { '' }
+    Write-Log 'launch-ok' @{
+        app      = $AppKey
+        pid      = $procId
+        ip       = $ipValue
+        country  = if ($pre.Ip) { $pre.Ip.Country } else { '' }
+        timezone = if ($pre.Ip) { $pre.Ip.Timezone } else { '' }
+        version  = $appInfo.Version
+        systemTz = (Get-TimeZone).Id
+    }
+
+    Write-Host ('已启动 {0}。代理与隐私参数已生效。' -f $appInfo.DisplayName) -ForegroundColor Green
+    Write-Host '请保持代理客户端运行；节点断开时应用不会回落直连。' -ForegroundColor DarkGray
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# 体检
+# ---------------------------------------------------------------------------
+
+function Invoke-Doctor {
+    Show-Banner
+    Write-Host '环境体检（不启动应用）' -ForegroundColor Cyan
+    $overall = 0
+
+    foreach ($appKey in @('claude', 'codex')) {
+        $display = $script:Config.apps.$appKey.displayName
+        Write-Section $display
+        try {
+            $appInfo = Get-AppInfo -AppKey $appKey
+            Write-Host ("安装路径：{0}" -f $appInfo.ExePath) -ForegroundColor DarkGray
+            Write-Host ("应用版本：{0}" -f $appInfo.Version) -ForegroundColor DarkGray
+            $pre = Invoke-Preflight -AppInfo $appInfo -Doctor
+            Write-Preflight -Result $pre
+            if ($pre.Failures.Count -gt 0) { $overall++ }
+        } catch {
+            Write-Host ("  [FAIL] {0}" -f $_.Exception.Message) -ForegroundColor Red
+            $overall++
+        }
+    }
+
+    Write-Section '系统信息'
+    Write-Host ("  时区：{0}" -f (Get-TimeZone).Id)
+    Write-Host ("  区域：{0}" -f (Get-Culture).Name)
+    try { Write-Host ("  GeoId：{0}" -f (Get-WinHomeLocation).GeoId) } catch { }
+    Write-Host ("  代理：{0}" -f $script:Config.proxy.url)
+    Write-Host ("  用户级 HTTPS_PROXY：{0}" -f [Environment]::GetEnvironmentVariable('HTTPS_PROXY', 'User'))
+    Write-Host ''
+
+    if ($overall -eq 0) {
+        Write-Host '体检完成：没有阻断项。' -ForegroundColor Green
+    } else {
+        Write-Host ("体检完成：{0} 个应用存在阻断项。" -f $overall) -ForegroundColor Yellow
+    }
+    Write-Log 'doctor' @{ failures = $overall; timezone = (Get-TimeZone).Id; culture = (Get-Culture).Name }
+    return 0
+}
+
+function Invoke-Status {
+    $probe = Get-EnvironmentProbe -MaxAge $MaxAge
+    $state = Get-State
+    $apps = [ordered]@{}
+    $totalFail = 0
+    $totalWarn = 0
+
+    foreach ($key in @('claude', 'codex')) {
+        $cfgApp = $script:Config.apps.$key
+        $entry = [ordered]@{
+            key         = $key
+            name        = $cfgApp.displayName
+            installed   = $false
+            version     = ''
+            running     = 0
+            lastVersion = $state.lastVersions[$key]
+            trustedIp   = $null
+            ipChanged   = $false
+            failures    = 0
+            warnings    = 0
+            checks      = @()
+            error       = $null
+        }
+        if ($state.trustedIps[$key]) { $entry.trustedIp = $state.trustedIps[$key].ip }
+        try {
+            $appInfo = Get-AppInfo -AppKey $key
+            $entry.installed = $true
+            $entry.version = $appInfo.Version
+            $pre = Invoke-Preflight -AppInfo $appInfo -Probe $probe
+            $entry.checks = @($pre.Checks | ForEach-Object {
+                [ordered]@{ name = $_.Name; status = $_.Status; detail = $_.Detail }
+            })
+            $entry.running = @($pre.Running).Count
+            $entry.failures = @($pre.Failures).Count
+            $entry.warnings = @($pre.Warnings).Count
+            $entry.ipChanged = [bool]$pre.IpChanged
+        } catch {
+            $entry.error = $_.Exception.Message
+            $entry.failures = 1
+        }
+        $totalFail += [int]$entry.failures
+        $totalWarn += [int]$entry.warnings
+        $apps[$key] = $entry
+    }
+
+    $rules = 0
+    try { $rules = @(Get-NetFirewallRule -DisplayName 'AI Guard - *' -ErrorAction SilentlyContinue).Count } catch { }
+
+    $geoId = $null
+    try { $geoId = (Get-WinHomeLocation).GeoId } catch { }
+
+    $payload = [ordered]@{
+        generatedAt = (Get-Date).ToString('o')
+        proxy       = [ordered]@{
+            url = $script:Config.proxy.url
+            ok  = [bool]$probe.ProxyOk
+        }
+        ip          = $probe.Ip
+        fraud       = $probe.Fraud
+        dns         = $probe.Dns
+        skew        = $probe.Skew
+        direct      = $probe.Direct
+        system      = [ordered]@{
+            timezone         = (Get-TimeZone).Id
+            culture          = (Get-Culture).Name
+            geoId            = $geoId
+            expectedTimezone = $script:Config.expected.windowsTimezone
+            expectedCulture  = $script:Config.expected.locale
+            expectedGeoId    = [int]$script:Config.expected.geoId
+        }
+        firewall    = [ordered]@{ rules = $rules }
+        apps        = $apps
+        health      = [ordered]@{ fail = $totalFail; warn = $totalWarn }
+        cached      = [bool]$probe.Cached
+    }
+
+    $json = $payload | ConvertTo-Json -Depth 8
+
+    if ($StatusFile) {
+        $dir = Split-Path -Parent $StatusFile
+        if ($dir -and -not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        [IO.File]::WriteAllText($StatusFile, $json, (New-Object Text.UTF8Encoding $false))
+    } else {
+        Write-Output $json
+    }
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# 系统对齐 / 恢复
+# ---------------------------------------------------------------------------
+
+function Invoke-Align {
+    if (-not (Test-Admin)) {
+        Write-Host '需要管理员权限来修改系统时区，正在请求提权...' -ForegroundColor Yellow
+        $code = Invoke-Elevated -ActionName 'align'
+        if ($code -eq 0) {
+            Write-Host '系统对齐完成。' -ForegroundColor Green
+        } else {
+            Write-Host ("系统对齐未完成（退出码 {0}）。" -f $code) -ForegroundColor Red
+        }
+        return $code
+    }
+
+    Show-Banner
+    Write-Host '系统对齐（时区 / 区域 / 国家）' -ForegroundColor Cyan
+
+    if (-not (Test-Path $BackupPath)) {
+        $backup = [ordered]@{
+            timezone   = (Get-TimeZone).Id
+            culture    = (Get-Culture).Name
+            geoId      = $null
+            capturedAt = (Get-Date).ToString('o')
+        }
+        try { $backup.geoId = (Get-WinHomeLocation).GeoId } catch { }
+        [IO.File]::WriteAllText($BackupPath, ($backup | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding $false))
+        Write-Host ("已备份当前设置：{0}" -f $BackupPath) -ForegroundColor DarkGray
+    }
+
+    $ok = $true
+
+    try {
+        Set-TimeZone -Id $script:Config.expected.windowsTimezone -ErrorAction Stop
+        Write-Host ("[PASS] 时区 -> {0}" -f $script:Config.expected.windowsTimezone) -ForegroundColor Green
+    } catch {
+        Write-Host ("[FAIL] 时区：{0}" -f $_.Exception.Message) -ForegroundColor Red
+        $ok = $false
+    }
+
+    try {
+        Set-Culture $script:Config.expected.locale -ErrorAction Stop
+        Write-Host ("[PASS] 区域 -> {0}" -f $script:Config.expected.locale) -ForegroundColor Green
+    } catch {
+        Write-Host ("[FAIL] 区域：{0}" -f $_.Exception.Message) -ForegroundColor Red
+        $ok = $false
+    }
+
+    try {
+        Set-WinHomeLocation -GeoId ([int]$script:Config.expected.geoId) -ErrorAction Stop
+        Write-Host ("[PASS] 国家 -> GeoId {0}" -f $script:Config.expected.geoId) -ForegroundColor Green
+    } catch {
+        Write-Host ("[WARN] 国家：{0}" -f $_.Exception.Message) -ForegroundColor Yellow
+    }
+
+    Write-Host ''
+    Write-Host '说明：时区立即生效；区域/国家设置对新启动的应用生效，部分应用可能需要重新登录或重启。' -ForegroundColor Yellow
+    Write-Log 'align' @{ timezone = (Get-TimeZone).Id; culture = (Get-Culture).Name; ok = $ok }
+    if ($ok) { return 0 } else { return 4 }
+}
+
+function Invoke-Restore {
+    if (-not (Test-Admin)) {
+        Write-Host '需要管理员权限来恢复系统时区，正在请求提权...' -ForegroundColor Yellow
+        $code = Invoke-Elevated -ActionName 'restore'
+        if ($code -eq 0) {
+            Write-Host '系统设置已恢复。' -ForegroundColor Green
+        } else {
+            Write-Host ("恢复未完成（退出码 {0}）。" -f $code) -ForegroundColor Red
+        }
+        return $code
+    }
+
+    Show-Banner
+    Write-Host '恢复系统时区 / 区域 / 国家' -ForegroundColor Cyan
+    if (-not (Test-Path $BackupPath)) {
+        Write-Host '没有找到系统备份文件。' -ForegroundColor Red
+        return 6
+    }
+
+    $backup = [IO.File]::ReadAllText($BackupPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+    $ok = $true
+
+    try {
+        if ($backup.timezone) {
+            Set-TimeZone -Id $backup.timezone -ErrorAction Stop
+            Write-Host ("[PASS] 时区 -> {0}" -f $backup.timezone) -ForegroundColor Green
+        }
+    } catch {
+        Write-Host ("[FAIL] 时区：{0}" -f $_.Exception.Message) -ForegroundColor Red
+        $ok = $false
+    }
+
+    try {
+        if ($backup.culture) {
+            Set-Culture $backup.culture -ErrorAction Stop
+            Write-Host ("[PASS] 区域 -> {0}" -f $backup.culture) -ForegroundColor Green
+        }
+    } catch {
+        Write-Host ("[FAIL] 区域：{0}" -f $_.Exception.Message) -ForegroundColor Red
+        $ok = $false
+    }
+
+    try {
+        if ($null -ne $backup.geoId) {
+            Set-WinHomeLocation -GeoId ([int]$backup.geoId) -ErrorAction Stop
+            Write-Host ("[PASS] 国家 -> GeoId {0}" -f $backup.geoId) -ForegroundColor Green
+        }
+    } catch {
+        Write-Host ("[WARN] 国家：{0}" -f $_.Exception.Message) -ForegroundColor Yellow
+    }
+
+    Write-Log 'restore' @{ ok = $ok; timezone = $backup.timezone; culture = $backup.culture }
+    if ($ok) { return 0 } else { return 4 }
+}
+
+# ---------------------------------------------------------------------------
+# 网络锁
+# ---------------------------------------------------------------------------
+
+function Invoke-LockInstall {
+    if (-not (Test-Admin)) {
+        Write-Host '安装网络锁需要管理员权限，正在请求提权...' -ForegroundColor Yellow
+        return (Invoke-Elevated -ActionName 'lock-install')
+    }
+
+    Show-Banner
+    Write-Host '安装网络锁（严格模式）' -ForegroundColor Cyan
+    Write-Host '作用：只允许 Claude/Codex 访问 127.0.0.1 和 ::1，其余 IPv4/IPv6 出站全部阻断。' -ForegroundColor Yellow
+    Write-Host '效果：WebRTC、QUIC、直连 DNS、遥测、自动更新都会被阻断；代理关闭时应用无法联网。' -ForegroundColor Yellow
+    Write-Host '注意：更新 Store 应用前请先移除网络锁，否则更新可能失败。' -ForegroundColor Yellow
+    if ($Force) {
+        Write-Host '已按 -Force 确认安装。' -ForegroundColor Yellow
+    } else {
+        $answer = Read-Host '输入 INSTALL 继续'
+        if ($answer -ne 'INSTALL') {
+            Write-Host '已取消。' -ForegroundColor Yellow
+            return 3
+        }
+    }
+
+    Get-NetFirewallRule -DisplayName 'AI Guard - *' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+
+    $targets = @()
+    try {
+        $claude = Get-AppInfo 'claude'
+        $targets += @{ Name = 'Claude'; Path = $claude.ExePath }
+    } catch {
+        Write-Host ("[WARN] Claude：{0}" -f $_.Exception.Message) -ForegroundColor Yellow
+    }
+    try {
+        $codex = Get-AppInfo 'codex'
+        $targets += @{ Name = 'Codex'; Path = $codex.ExePath }
+        $codexBackend = Join-Path $codex.Package.InstallLocation 'app\resources\codex.exe'
+        if (Test-Path $codexBackend) {
+            $targets += @{ Name = 'CodexBackend'; Path = $codexBackend }
+        }
+    } catch {
+        Write-Host ("[WARN] Codex：{0}" -f $_.Exception.Message) -ForegroundColor Yellow
+    }
+
+    $backendRoot = Join-Path $env:LOCALAPPDATA 'OpenAI\Codex\bin'
+    if (Test-Path $backendRoot) {
+        $i = 0
+        Get-ChildItem $backendRoot -Recurse -Filter 'codex.exe' -ErrorAction SilentlyContinue | ForEach-Object {
+            $i++
+            $targets += @{ Name = ("CodexBackend{0}" -f $i); Path = $_.FullName }
+        }
+    }
+
+    if ($targets.Count -eq 0) {
+        Write-Host '没有找到可加锁的应用。' -ForegroundColor Red
+        return 2
+    }
+
+    foreach ($t in $targets) {
+        $base = "AI Guard - $($t.Name)"
+        New-NetFirewallRule -DisplayName "$base - IPv4" -Direction Outbound -Program $t.Path -Action Block -RemoteAddress @('0.0.0.0-126.255.255.255', '128.0.0.0-255.255.255.255') -Profile Any -Enabled True -ErrorAction Stop | Out-Null
+        New-NetFirewallRule -DisplayName "$base - IPv6" -Direction Outbound -Program $t.Path -Action Block -RemoteAddress @('2000::/3', 'fc00::/7', 'fe80::/10') -Profile Any -Enabled True -ErrorAction Stop | Out-Null
+        Write-Host ("[PASS] {0} -> {1}" -f $t.Name, $t.Path) -ForegroundColor Green
+    }
+
+    Write-Host '网络锁已安装。' -ForegroundColor Green
+    Write-Log 'lock-install' @{ targets = @($targets | ForEach-Object { $_.Path }) }
+    return 0
+}
+
+function Invoke-LockRemove {
+    if (-not (Test-Admin)) {
+        Write-Host '移除网络锁需要管理员权限，正在请求提权...' -ForegroundColor Yellow
+        return (Invoke-Elevated -ActionName 'lock-remove')
+    }
+
+    Show-Banner
+    $rules = @(Get-NetFirewallRule -DisplayName 'AI Guard - *' -ErrorAction SilentlyContinue)
+    if ($rules.Count -eq 0) {
+        Write-Host '没有安装网络锁。' -ForegroundColor Gray
+        return 0
+    }
+    $rules | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+    Write-Host ("已移除 {0} 条网络锁规则。" -f $rules.Count) -ForegroundColor Green
+    Write-Log 'lock-remove' @{ count = $rules.Count }
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# 其他操作
+# ---------------------------------------------------------------------------
+
+function Invoke-TrustIp {
+    Show-Banner
+    Write-Host '信任当前出口 IP' -ForegroundColor Cyan
+    $ip = Get-IpInfo -Proxy $script:Config.proxy.url
+    if (-not $ip) {
+        Write-Host '无法通过代理读取 IP，请检查代理。' -ForegroundColor Red
+        return 2
+    }
+    if ($ip.Country -ne $script:Config.expected.country -or $ip.Timezone -ne $script:Config.expected.timezone) {
+        Write-Host ("当前 IP {0} · {1} · {2} 不符合要求。" -f $ip.Ip, $ip.Country, $ip.Timezone) -ForegroundColor Red
+        return 2
+    }
+    Write-Host ("当前 IP：{0} · {1}, {2} · {3}" -f $ip.Ip, $ip.City, $ip.Country, $ip.Timezone) -ForegroundColor White
+    if ($Force) {
+        Write-Host '已按 -Force 接受当前 IP。' -ForegroundColor Yellow
+    } else {
+        $answer = Read-Host '确认把这个 IP 设为新的可信 IP？输入 TRUST 继续'
+        if ($answer -ne 'TRUST') {
+            Write-Host '已取消。' -ForegroundColor Yellow
+            return 3
+        }
+    }
+    $state = Get-State
+    foreach ($key in @('claude', 'codex')) {
+        $state.trustedIps[$key] = [pscustomobject]@{
+            ip        = $ip.Ip
+            country   = $ip.Country
+            timezone  = $ip.Timezone
+            trustedAt = (Get-Date).ToString('o')
+        }
+    }
+    Save-State -State $state
+    Write-Log 'trust-ip' @{ ip = $ip.Ip; country = $ip.Country; timezone = $ip.Timezone }
+    Write-Host '已更新。' -ForegroundColor Green
+    return 0
+}
+
+function Invoke-ShowLogs {
+    if (Test-Path $LogPath) {
+        Get-Content $LogPath -Tail 25 | ForEach-Object { Write-Host $_ }
+    } else {
+        Write-Host '暂无日志。' -ForegroundColor Gray
+    }
+    try { Start-Process explorer.exe $LogDir } catch { }
+}
+
+function Invoke-OpenConfig {
+    Start-Process notepad.exe -ArgumentList $ConfigPath
+}
+
+function Get-AppIcon {
+    param([string]$AppKey)
+    try {
+        $a = Get-AppInfo $AppKey
+        return ($a.ExePath + ',0')
+    } catch {
+        return (Join-Path $env:SystemRoot 'System32\imageres.dll,109')
+    }
+}
+
+function Invoke-InstallShortcuts {
+    $desktop = [Environment]::GetFolderPath('Desktop')
+    $startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+    $vbs = Join-Path $ScriptRoot 'AI 环境守卫.vbs'
+    $icon = Join-Path $ScriptRoot 'app\aiguard.ico'
+    if (-not (Test-Path $vbs)) {
+        Write-Host ("缺少桌面启动器：{0}" -f $vbs) -ForegroundColor Red
+        return 2
+    }
+
+    $legacy = @('AI 环境守卫', 'Claude 安全启动', 'Codex 安全启动', 'AI 环境体检', '系统对齐')
+    foreach ($name in $legacy) {
+        $path = Join-Path $desktop ($name + '.lnk')
+        if (Test-Path $path) { Remove-Item $path -Force -ErrorAction SilentlyContinue }
+    }
+    $oldMenu = Join-Path $startMenu 'AI 环境守卫'
+    if (Test-Path $oldMenu) { Remove-Item $oldMenu -Recurse -Force -ErrorAction SilentlyContinue }
+
+    $ws = New-Object -ComObject WScript.Shell
+    foreach ($dir in @($desktop, $startMenu)) {
+        $lnk = Join-Path $dir 'AI 环境守卫.lnk'
+        $sc = $ws.CreateShortcut($lnk)
+        $sc.TargetPath = Join-Path $env:SystemRoot 'System32\wscript.exe'
+        $sc.Arguments = '"' + $vbs + '"'
+        $sc.WorkingDirectory = $ScriptRoot
+        if (Test-Path $icon) { $sc.IconLocation = $icon + ',0' }
+        $sc.Description = 'Claude / Codex 桌面端安全启动、环境体检与网络锁'
+        $sc.WindowStyle = 1
+        $sc.Save()
+    }
+
+    Write-Host '已创建单一入口：桌面与开始菜单的「AI 环境守卫」' -ForegroundColor Green
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# 菜单
+# ---------------------------------------------------------------------------
+
+function Show-Menu {
+    while ($true) {
+        Show-Banner
+        $state = Get-State
+        $trusted = $state.trustedIps['claude']
+        $proxyUri = [Uri]$script:Config.proxy.url
+        $proxyOk = Test-TcpPort -HostName $proxyUri.Host -Port $proxyUri.Port -TimeoutMs 800
+
+        $proxyState = if ($proxyOk) { '在线' } else { '离线' }
+        $proxyColor = if ($proxyOk) { 'Green' } else { 'Red' }
+        Write-Host ("代理 {0}：{1}" -f $script:Config.proxy.url, $proxyState) -ForegroundColor $proxyColor
+
+        if ($trusted) {
+            Write-Host ("锁定 IP：{0}（{1}, {2}）" -f $trusted.ip, $trusted.country, $trusted.timezone) -ForegroundColor Gray
+        } else {
+            Write-Host '锁定 IP：尚未记录' -ForegroundColor Yellow
+        }
+
+        Write-Host ("系统时区：{0}    系统区域：{1}" -f (Get-TimeZone).Id, (Get-Culture).Name) -ForegroundColor Gray
+        Write-Host ''
+        Write-Host '  1. 启动 Claude 桌面端（安全模式）' -ForegroundColor White
+        Write-Host '  2. 启动 Codex 桌面端（安全模式）' -ForegroundColor White
+        Write-Host '  3. 环境体检' -ForegroundColor White
+        Write-Host '  4. 系统对齐（时区/区域，需管理员）' -ForegroundColor White
+        Write-Host '  5. 恢复系统时区/区域' -ForegroundColor DarkGray
+        Write-Host '  6. 安装网络锁（严格模式，需管理员）' -ForegroundColor White
+        Write-Host '  7. 移除网络锁' -ForegroundColor DarkGray
+        Write-Host '  8. 信任当前出口 IP（换节点后使用）' -ForegroundColor White
+        Write-Host '  9. 查看最近日志' -ForegroundColor DarkGray
+        Write-Host '  c. 打开配置文件' -ForegroundColor DarkGray
+        Write-Host '  0. 退出' -ForegroundColor DarkGray
+        Write-Host ''
+
+        $choice = Read-Host '请选择'
+        switch ($choice.Trim().ToLower()) {
+            '1' { [void](Invoke-Launch -AppKey 'claude'); Read-Host '按 Enter 返回菜单' }
+            '2' { [void](Invoke-Launch -AppKey 'codex'); Read-Host '按 Enter 返回菜单' }
+            '3' { [void](Invoke-Doctor); Read-Host '按 Enter 返回菜单' }
+            '4' { [void](Invoke-Align); Read-Host '按 Enter 返回菜单' }
+            '5' { [void](Invoke-Restore); Read-Host '按 Enter 返回菜单' }
+            '6' { [void](Invoke-LockInstall); Read-Host '按 Enter 返回菜单' }
+            '7' { [void](Invoke-LockRemove); Read-Host '按 Enter 返回菜单' }
+            '8' { [void](Invoke-TrustIp); Read-Host '按 Enter 返回菜单' }
+            '9' { Invoke-ShowLogs; Read-Host '按 Enter 返回菜单' }
+            'c' { Invoke-OpenConfig }
+            '0' { return }
+            default {
+                Write-Host '无效选项。' -ForegroundColor Yellow
+                Start-Sleep -Seconds 1
+            }
+        }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 入口
+# ---------------------------------------------------------------------------
+
+Initialize-Dirs
+
+try {
+    $script:Config = Get-Config
+} catch {
+    Write-Host ("无法读取配置：{0}" -f $_.Exception.Message) -ForegroundColor Red
+    exit 1
+}
+
+if (-not (Test-Path $Curl)) {
+    Write-Host ("缺少 curl.exe：{0}" -f $Curl) -ForegroundColor Red
+    exit 1
+}
+
+try {
+    switch ($Action) {
+        'menu' {
+            Show-Menu
+            exit 0
+        }
+        'launch' {
+            $code = Invoke-Launch -AppKey $App
+            if ($PauseOnExit -and -not $NonInteractive) { Write-Host ''; Read-Host '按 Enter 关闭' }
+            exit $code
+        }
+        'doctor' {
+            $code = Invoke-Doctor
+            if ($PauseOnExit -and -not $NonInteractive) { Read-Host '按 Enter 关闭' }
+            exit $code
+        }
+        'status' {
+            exit (Invoke-Status)
+        }
+        'align' {
+            $code = Invoke-Align
+            if ($PauseOnExit -and -not $NonInteractive) { Read-Host '按 Enter 关闭' }
+            exit $code
+        }
+        'restore' {
+            $code = Invoke-Restore
+            if ($PauseOnExit -and -not $NonInteractive) { Read-Host '按 Enter 关闭' }
+            exit $code
+        }
+        'lock-install' {
+            $code = Invoke-LockInstall
+            if ($PauseOnExit -and -not $NonInteractive) { Read-Host '按 Enter 关闭' }
+            exit $code
+        }
+        'lock-remove' {
+            $code = Invoke-LockRemove
+            if ($PauseOnExit -and -not $NonInteractive) { Read-Host '按 Enter 关闭' }
+            exit $code
+        }
+        'trust-ip' {
+            $code = Invoke-TrustIp
+            if ($PauseOnExit -and -not $NonInteractive) { Read-Host '按 Enter 关闭' }
+            exit $code
+        }
+        'logs' {
+            Invoke-ShowLogs
+            if ($PauseOnExit -and -not $NonInteractive) { Read-Host '按 Enter 关闭' }
+            exit 0
+        }
+        'install-shortcuts' {
+            $code = Invoke-InstallShortcuts
+            if ($PauseOnExit -and -not $NonInteractive) { Read-Host '按 Enter 关闭' }
+            exit $code
+        }
+        'open-config' {
+            Invoke-OpenConfig
+            exit 0
+        }
+        default {
+            Show-Menu
+            exit 0
+        }
+    }
+} catch {
+    Write-Host ''
+    Write-Host ("发生错误：{0}" -f $_.Exception.Message) -ForegroundColor Red
+    Write-Host $_.ScriptStackTrace -ForegroundColor DarkGray
+    Write-Log 'fatal' @{ action = $Action; error = $_.Exception.Message }
+    if ($PauseOnExit -and -not $NonInteractive) { Read-Host '按 Enter 关闭' }
+    exit 1
+}

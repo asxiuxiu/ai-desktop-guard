@@ -1,0 +1,10 @@
+# 运行时数据：每台机器各自生成，不提交
+logs/
+state/
+*.tmp
+out.json
+
+# 系统垃圾
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "expected": {
+    "country": "US",
+    "countryName": "United States",
+    "timezone": "America/Los_Angeles",
+    "windowsTimezone": "Pacific Standard Time",
+    "locale": "en-US",
+    "geoId": 244
+  },
+  "proxy": {
+    "url": "http://127.0.0.1:15236"
+  },
+  "apps": {
+    "claude": {
+      "displayName": "Claude",
+      "packageName": "Claude",
+      "appId": "Claude_pzs8sxrjxfjjc!Claude",
+      "processName": "Claude",
+      "exeRelative": "app\\Claude.exe"
+    },
+    "codex": {
+      "displayName": "Codex",
+      "packageName": "OpenAI.Codex",
+      "appId": "OpenAI.Codex_2p2nqsd0c76g0!App",
+      "processName": "ChatGPT",
+      "exeRelative": "app\\ChatGPT.exe"
+    }
+  },
+  "ipPolicy": {
+    "pin": true,
+    "blockOnChange": true,
+    "maxFraudScore": 60,
+    "warnOnHosting": true,
+    "warnOnProxyFlag": true
+  },
+  "clock": {
+    "maxSkewSeconds": 120
+  },
+  "dns": {
+    "requireCountryMatch": true
+  },
+  "system": {
+    "requireTimezoneMatch": true,
+    "warnOnCultureMismatch": true
+  },
+  "launch": {
+    "extraSwitches": [
+      "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+      "--disable-quic",
+      "--disable-background-networking",
+      "--dns-prefetch-disable",
+      "--no-pings",
+      "--accept-lang=en-US,en",
+      "--lang=en-US"
+    ]
+  }
+}
