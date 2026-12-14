@@ -35,6 +35,7 @@ $script:ToastTimer = $null
 $script:PageTransforms = @{}
 $script:Busy = $false
 $script:Booted = $false
+$script:RouteView = 'direct'
 
 function Br([string]$Hex) { return (New-Object System.Windows.Media.BrushConverter).ConvertFromString($Hex) }
 function Set-Text($Element, [string]$Text) {
@@ -124,7 +125,7 @@ $names = @(
     'CardCodex', 'ShiftCodex', 'CodexMarkBig', 'CodexMarkChip', 'CodexVersion', 'CodexDot', 'CodexStatus', 'CodexHint', 'BtnCodex', 'CodexBadge', 'BtnCodexDoctor',
     'EnvMeta', 'EnvTiles', 'GithubHomeStatus', 'BtnGithubHome', 'BtnDoctor', 'BtnNetwork', 'BtnLogs',
     'NetworkHeroDot', 'NetworkHeroTitle', 'NetworkHeroSub', 'RouteBadge', 'RouteBadgeText', 'NetworkRouteHint', 'BtnRouteTest', 'BtnRouteToggle', 'BtnOpenVeee', 'BtnNetworkRefresh',
-    'NetworkStats', 'DomainCount', 'DomainInput', 'BtnDomainAdd', 'RouteList', 'BtnDomainRemove', 'ProxyPortInput', 'BtnProxySave', 'SystemProxyText', 'RouteTestMeta', 'RouteTestResult', 'GithubBadge', 'GithubStatus', 'GithubDetail', 'BtnGithubRestore', 'BtnGithubTest', 'BtnGithubOptimize',
+    'NetworkStats', 'DomainCount', 'BtnRouteDirect', 'BtnRouteProxy', 'DomainEditor', 'DomainInput', 'BtnDomainAdd', 'RouteList', 'BtnDomainRemove', 'DomainFooterText', 'ProxyPortInput', 'BtnProxySave', 'SystemProxyText', 'RouteTestMeta', 'RouteTestResult', 'GithubBadge', 'GithubStatus', 'GithubDetail', 'BtnGithubRestore', 'BtnGithubTest', 'BtnGithubOptimize',
     'DoctorSub', 'DoctorUpdated', 'BtnDoctorPage', 'DoctorClaudeMeta', 'DoctorCodexMeta', 'DoctorClaudeList', 'DoctorCodexList',
     'LockBadge', 'LockBadgeText', 'LockDesc', 'BtnLockInstall', 'BtnLockRemove', 'SysTz', 'SysCulture', 'SysGeo', 'BtnAlign2', 'BtnRestore2', 'TrustedClaude', 'TrustedCodex', 'BtnTrust2', 'ProxyUrl', 'BtnOpenConfig', 'BtnOpenFolder',
     'BtnRefreshLogs', 'BtnOpenLogDir', 'LogList', 'Overlay', 'OverlayIcon', 'OverlayTitle', 'OverlayMessage', 'BtnOverlayCancel', 'BtnOverlayOk', 'Toast', 'ToastDot', 'ToastText'
@@ -253,7 +254,7 @@ function Apply-Header($Status) {
         Set-Text $ui.HeroRegion ("{0}, {1}" -f $Status.ip.region, $Status.ip.country)
     } else { Set-Text $ui.HeroRegion '地区未知' }
     if ($Status.routing.Enabled) {
-        Set-Text $ui.HeroRoute $(if ($Status.routing.Effective) { "智能分流 · $($Status.routing.Domains.Count) 个域名" } else { '分流规则待修复' })
+        Set-Text $ui.HeroRoute $(if ($Status.routing.Effective) { "智能分流 · $($Status.routing.Domains.Count) 域名 + $($Status.routing.Suffixes.Count) 后缀" } else { '分流规则待修复' })
     } else { Set-Text $ui.HeroRoute '智能分流未启用' }
     try { Set-Text $ui.LastScanText ([datetime]::Parse($Status.generatedAt).ToString('HH:mm:ss')) } catch { }
 }
@@ -285,11 +286,34 @@ function Apply-Tiles($Status) {
     $items = New-Object System.Collections.ArrayList
     [void]$items.Add([pscustomobject]@{ Label = 'Veee 代理'; Value = $(if ($Status.proxy.ok) { '已连接' } else { '未连接' }); Hint = $Status.proxy.url; Dot = $(if ($Status.proxy.ok) { '#48B995' } else { '#E9778B' }) })
     [void]$items.Add([pscustomobject]@{ Label = '出口地区'; Value = $(if ($Status.ip) { "$($Status.ip.region), $($Status.ip.country)" } else { '—' }); Hint = $(if ($Status.ip) { $Status.ip.ip } else { '无法读取' }); Dot = '#8D7FE1' })
-    [void]$items.Add([pscustomobject]@{ Label = '智能分流'; Value = $(if ($Status.routing.Enabled) { if ($Status.routing.Effective) { '运行中' } else { '待修复' } } else { '未启用' }); Hint = "$($Status.routing.Domains.Count) 个直连域名"; Dot = $(if ($Status.routing.Effective) { '#48B995' } elseif ($Status.routing.Enabled) { '#E5AA45' } else { '#A29EB2' }) })
+    [void]$items.Add([pscustomobject]@{ Label = '智能分流'; Value = $(if ($Status.routing.Enabled) { if ($Status.routing.Effective) { '运行中' } else { '待修复' } } else { '未启用' }); Hint = "$($Status.routing.Domains.Count) 域名 · $($Status.routing.Suffixes.Count) 后缀"; Dot = $(if ($Status.routing.Effective) { '#48B995' } elseif ($Status.routing.Enabled) { '#E5AA45' } else { '#A29EB2' }) })
     $dns = Check-Of $Status.apps.claude 'DNS 出口'
     [void]$items.Add([pscustomobject]@{ Label = 'DNS 出口'; Value = $(if ($Status.dns) { '已检测' } else { '—' }); Hint = $(if ($Status.dns) { $Status.dns.ip } else { '未返回结果' }); Dot = $statusColor[$dns.status] })
     $ui.EnvTiles.ItemsSource = $items
     try { Set-Text $ui.EnvMeta ("刷新于 {0}" -f [datetime]::Parse($Status.generatedAt).ToString('HH:mm:ss')) } catch { }
+}
+function Apply-RouteList($Route) {
+    $rows = New-Object System.Collections.ArrayList
+    $isDirect = $script:RouteView -eq 'direct'
+    $ui.BtnRouteDirect.Background = Br $(if ($isDirect) { '#E9E3FC' } else { '#FFFFFF' })
+    $ui.BtnRouteProxy.Background = Br $(if ($isDirect) { '#FFFFFF' } else { '#E9E3FC' })
+    $ui.DomainEditor.Visibility = if ($isDirect) { 'Visible' } else { 'Collapsed' }
+    $ui.BtnDomainRemove.Visibility = if ($isDirect) { 'Visible' } else { 'Collapsed' }
+    if ($isDirect) {
+        foreach ($suffix in @($Route.Suffixes)) { [void]$rows.Add([pscustomobject]@{ Domain = '*.' + $suffix; IsCustom = $false; Kind = '后缀'; BadgeBg = '#E4F3ED'; BadgeColor = '#4B927D' }) }
+        $custom = @($Route.CustomDomains)
+        foreach ($domain in @($Route.Domains)) {
+            $isCustom = $custom -contains $domain
+            [void]$rows.Add([pscustomobject]@{ Domain = $domain; IsCustom = $isCustom; Kind = $(if ($isCustom) { '自定义' } else { '内置' }); BadgeBg = $(if ($isCustom) { '#E8E2FA' } else { '#F0EEF4' }); BadgeColor = $(if ($isCustom) { '#7563CF' } else { '#9992A3' }) })
+        }
+        Set-Text $ui.DomainCount "$($Route.Domains.Count) 个域名 + $($Route.Suffixes.Count) 个后缀"
+        Set-Text $ui.DomainFooterText '规则来源见 rules\SOURCES.md'
+    } else {
+        foreach ($domain in @($Route.ProxyDomains)) { [void]$rows.Add([pscustomobject]@{ Domain = $domain; IsCustom = $false; Kind = 'PROXY'; BadgeBg = '#E4F3ED'; BadgeColor = '#4B927D' }) }
+        Set-Text $ui.DomainCount "$($Route.ProxyDomains.Count) 个海外域名 · 未命中也走 Veee"
+        Set-Text $ui.DomainFooterText '海外规则优先于国内规则 · 只读名单'
+    }
+    $ui.RouteList.ItemsSource = $rows
 }
 function Apply-Network($Status) {
     $route = $Status.routing
@@ -299,26 +323,20 @@ function Apply-Network($Status) {
     if ($route.Enabled) {
         Set-Text $ui.RouteBadgeText $(if ($route.Effective) { '分流运行中' } else { "$($route.MissingRules) 条规则缺失" })
         Set-Text $ui.BtnRouteToggle $(if ($route.Effective) { '关闭智能分流' } else { '修复分流规则' })
-        Set-Text $ui.NetworkRouteHint $(if ($route.Effective) { "系统绕过规则已生效 · $($route.BypassCount) 条" } else { '点「修复分流规则」重新写入缺失项' })
+        Set-Text $ui.NetworkRouteHint $(if ($route.Effective) { "本机 PAC 运行中 · $($route.Domains.Count) 域名 + $($route.Suffixes.Count) 后缀" } else { '点「修复分流规则」重新生成 PAC 并补齐兜底规则' })
     } else {
         Set-Text $ui.RouteBadgeText '未启用'; Set-Text $ui.BtnRouteToggle '启用智能分流'; Set-Text $ui.NetworkRouteHint '启用前自动备份，关闭不会停止 Veee'
     }
-    if ($route.AutoConfigUrl) { Set-Text $ui.NetworkRouteHint "检测到 PAC：$($route.AutoConfigUrl)，它可能优先于绕过列表" }
+    if ($route.AutoConfigUrl -and $route.AutoConfigUrl -ne $route.PacUrl) { Set-Text $ui.NetworkRouteHint "检测到其他 PAC：$($route.AutoConfigUrl)，请先确认它与本工具不冲突" }
     $stats = New-Object System.Collections.ArrayList
     [void]$stats.Add([pscustomobject]@{ Label = 'HTTP 代理'; Value = $(if ($route.ProxyOk) { '可用' } else { '不可用' }); Hint = $route.ProxyUrl })
     [void]$stats.Add([pscustomobject]@{ Label = 'SOCKS5'; Value = $route.SocksUrl; Hint = '由 Veee 提供' })
     [void]$stats.Add([pscustomobject]@{ Label = '直连出口'; Value = $(if ($Status.direct) { $Status.direct.country } else { '—' }); Hint = $(if ($Status.direct) { $Status.direct.ip } else { '无法读取' }) })
     [void]$stats.Add([pscustomobject]@{ Label = 'Veee 进程'; Value = $(if ($route.VeeeRunning) { '正在运行' } else { '未运行' }); Hint = "$($route.VeeeProcesses) 个进程" })
     $ui.NetworkStats.ItemsSource = $stats
-    $custom = @($route.CustomDomains)
-    $rows = New-Object System.Collections.ArrayList
-    foreach ($domain in @($route.Domains)) {
-        $isCustom = $custom -contains $domain
-        [void]$rows.Add([pscustomobject]@{ Domain = $domain; IsCustom = $isCustom; Kind = $(if ($isCustom) { '自定义' } else { '内置' }); BadgeBg = $(if ($isCustom) { '#E8E2FA' } else { '#F0EEF4' }); BadgeColor = $(if ($isCustom) { '#7563CF' } else { '#9992A3' }) })
-    }
-    $ui.RouteList.ItemsSource = $rows; Set-Text $ui.DomainCount "$($rows.Count) 个域名及其子域名不经过 Veee"
+    Apply-RouteList $route
     if (-not $ui.ProxyPortInput.IsKeyboardFocused) { try { Set-Text $ui.ProxyPortInput ([Uri]$route.ConfiguredUrl).Port } catch { } }
-    Set-Text $ui.SystemProxyText "系统代理：$($route.SystemProxy) · 绕过 $($route.BypassCount) 条"
+    Set-Text $ui.SystemProxyText "系统代理：$($route.SystemProxy) · PAC $(if ($route.PacOk) { '正常' } else { '未运行' }) · 兜底 $($route.BypassCount) 条"
     if ($route.LastTest) {
         $test = $route.LastTest
         Set-Text $ui.RouteTestMeta ([datetime]::Parse($test.At).ToString('HH:mm:ss'))
@@ -551,6 +569,8 @@ $ui.BtnRouteTest.Add_Click({
     $file = Join-Path $env:TEMP ('aiguard-route-' + [guid]::NewGuid().ToString('N') + '.json')
     Start-Action route-test '正在真实测试 Kimi / Claude…' -Kind route-test -StatusFile $file -ExtraArgs "-StatusFile `"$file`""
 })
+$ui.BtnRouteDirect.Add_Click({ $script:RouteView = 'direct'; if ($script:Status) { Apply-RouteList $script:Status.routing } })
+$ui.BtnRouteProxy.Add_Click({ $script:RouteView = 'proxy'; if ($script:Status) { Apply-RouteList $script:Status.routing } })
 $ui.BtnDomainAdd.Add_Click({
     $domain = $ui.DomainInput.Text.Trim().ToLowerInvariant()
     if (-not $domain) { Show-Toast '先输入一个域名，例如 example.com' 'warn'; return }

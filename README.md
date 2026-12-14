@@ -39,27 +39,29 @@ macOS 移植分析见 [`docs/macos.md`](docs/macos.md)。
 - Kimi、月之暗面及常见国内服务：**DIRECT 直连**
 - Claude、Codex 和其他未命中域名：**走 Veee**
 
-内置直连名单包括 `kimi.com`、`moonshot.cn`、`moonshotai.cn`、`msh.team`，以及百度、QQ、微信、B 站、淘宝、京东、支付宝、知乎、微博、抖音等常见国内域名。每个域名同时覆盖其子域名。
+当前精选规则包含 **2,089 个国内域名、3,518 个海外域名、48 个国内后缀**，加上核心与自定义规则后，界面按实际总数展示。覆盖国内主要互联网、云计算、AI、游戏、影音、电商、出行、金融和运营商服务，以及常见海外 AI、开发、社交和影音服务。
+
+规则参考 Loyalsoldier/v2ray-rules-dat、v2fly/domain-list-community 和 MetaCubeX/meta-rules-dat，经过交叉校验与子域名去重，不是随意手写的网站清单。详细来源、筛选方法和路由优先级见 [`rules/SOURCES.md`](rules/SOURCES.md)。界面可切换「国内直连 / 海外代理」名单；海外规则优先，其他未命中域名默认走 Veee。
 
 ### 日常使用
 
 1. 打开「智能分流」，确认 Veee 已连接。
 2. 点「启用智能分流」。首次启用会备份原来的 Windows 绕过列表和用户级 `NO_PROXY`。
-3. 点「测试分流」，应用会真实请求 `www.kimi.com` 与 `claude.ai`：
-   - Kimi 应为 `DIRECT`，HTTP 200 表示请求成功。
+3. 点「测试分流」，应用会真实请求 `www.kimi.com`、`www.baidu.com` 与 `claude.ai`：
+   - Kimi、百度应为 `DIRECT`，HTTP 200 表示请求成功。
    - Claude 应为 `PROXY`；HTTP 403 也可能是服务自身的访问策略，只要传输成功且路由为 PROXY，分流检查就符合预期。
-4. 添加自定义直连域名时只填 `example.com`，不要带协议或路径；选中自定义域名后可以移除。内置名单可在 `config.json` 调整。
+4. 添加自定义直连域名时只填 `example.com`，不要带协议或路径；选中自定义域名后可以移除。核心名单在 `config.json`，完整精选名单在 `rules\` 中调整。
 5. Veee 改端口后，在「Veee 端口」输入新的 HTTP 端口并保存。保存会同步到 `config.json`、系统代理、应用启动参数和用户级代理环境变量。
 
 ### 实现方式与边界
 
-分流使用 Windows 的 **代理绕过列表（ProxyOverride）**，并同步用户级 `NO_PROXY` / `no_proxy`。不安装额外代理内核，不常驻第二个转发进程，也不会修改 UniVPN 的 PAC 文件。
+完整规则由本机 **PAC（代理自动配置）**执行，并同步用户级 `NO_PROXY` / `no_proxy`。核心域名与后缀同时写入 Windows `ProxyOverride` 和应用启动参数作为兜底。完整名单不直接塞进注册表，避免 WinINet 对超长绕过字符串的容量限制。
 
-- 对遵循 Windows 系统代理或 `NO_PROXY` 的应用有效。
-- 硬编码其他代理、忽略系统代理或自带独立路由规则的软件，不受此名单控制。
-- 如果检测到 PAC 自动配置，界面会提醒；PAC 可能优先于绕过列表。
-- 点「关闭智能分流」会恢复启用前的绕过列表与 `NO_PROXY`，**不会关闭 Veee，也不会改掉当前代理端口**。
-- 如果 Veee 或别的软件重写了系统规则，页面会显示规则缺失，可一键修复。
+- PAC 服务只监听 `127.0.0.1:15238`，仅提供 `proxy.pac` 与健康检查，**不转发网络流量、不需要管理员权限、不向局域网开放**。
+- 对遵循 Windows 系统代理或 `NO_PROXY` 的应用有效；硬编码其他代理或忽略系统代理的软件不受控制。
+- 如果检测到其他 PAC 自动配置，界面会提醒；启用本工具时会备份原 PAC 地址。
+- 点「关闭智能分流」会恢复原绕过列表、原 PAC 设置与 `NO_PROXY`，停止本机 PAC 服务，**不会关闭 Veee，也不会改掉当前代理端口**。
+- 如果 Veee 或别的软件重写了系统规则，或 PAC 服务退出，页面会显示异常，可一键修复。
 
 运行时备份在 `state\routing-backup.json`，测试结果在 `state\route-test.json`。
 
@@ -143,7 +145,9 @@ AI-Desktop-Guard\
 │  └─ aiguard.ico           应用图标
 ├─ launcher.ps1             体检、启动、分流、地区策略与系统设置
 ├─ modules\
-│  └─ GitHub.ps1            Git 全局配置、SSH 443 优化、测试与恢复
+│  ├─ GitHub.ps1            Git 全局配置、SSH 443 优化、测试与恢复
+│  └─ PacServer.ps1         仅监听本机回环的 PAC 规则服务
+├─ rules\                   国内、海外与后缀精选规则及来源说明
 ├─ config.json              期望地区、Veee 端口、直连名单、启动参数
 ├─ launcher.cmd             命令行菜单（后备）
 ├─ bin\                     命令行快捷入口（后备）
@@ -153,6 +157,8 @@ AI-Desktop-Guard\
    ├─ state.json            可信国家/州省、最近 IP、应用版本
    ├─ routing-backup.json   分流启用前的绕过设置
    ├─ route-test.json       最近一次真实分流测试
+   ├─ aiguard.pac           由精选规则生成的本机 PAC 文件
+   ├─ pac-server.json       PAC 服务进程信息
    ├─ github-backup.json    GitHub 优化前的 Git 与 SSH 配置
    ├─ github-test.json      最近一次 GitHub HTTPS / SSH 测试
    ├─ system-backup.json    系统设置原始备份

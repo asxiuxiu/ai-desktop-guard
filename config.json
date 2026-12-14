@@ -13,6 +13,7 @@
                   "socksUrl":  "socks5://127.0.0.1:15235"
               },
     "routing":  {
+                    "pacPort":  15238,
                     "directDomains":  [
                                           "kimi.com",
                                           "moonshot.cn",

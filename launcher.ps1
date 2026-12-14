@@ -254,13 +254,45 @@ function Normalize-Domain {
     return $hostName
 }
 
+function Get-RuleFileDomains {
+    param([string]$Name)
+    $path = Join-Path $ScriptRoot ('rules\' + $Name)
+    if (-not (Test-Path $path)) { return @() }
+    return @([IO.File]::ReadAllLines($path, [Text.Encoding]::UTF8) | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ -and -not $_.StartsWith('#') } | Sort-Object -Unique)
+}
+
+function Get-DirectSuffixes { return @(Get-RuleFileDomains 'cn-suffixes.txt') }
+function Get-ProxyDomains { return @(Get-RuleFileDomains 'proxy.txt') }
+
 function Get-DirectDomains {
-    $domains = @()
+    $domains = @(Get-RuleFileDomains 'cn-direct.txt')
     if ($script:Config.routing) {
         $domains += @($script:Config.routing.directDomains)
         $domains += @($script:Config.routing.customDomains)
     }
-    return @($domains | Where-Object { $_ } | ForEach-Object { Normalize-Domain $_ } | Sort-Object -Unique)
+    $proxyDomains = @(Get-ProxyDomains)
+    return @($domains | Where-Object { $_ -and $proxyDomains -notcontains $_ } | ForEach-Object { Normalize-Domain $_ } | Sort-Object -Unique)
+}
+
+function Get-AppBypassRules {
+    $core = @($script:Config.routing.directDomains) + @($script:Config.routing.customDomains)
+    $rules = @(Expand-BypassDomains @($core | Where-Object { $_ }))
+    foreach ($suffix in @(Get-DirectSuffixes)) { $rules += '*.' + $suffix }
+    return @($rules | Sort-Object -Unique)
+}
+
+function Get-SystemBypassRules {
+    $rules = @(Get-AppBypassRules)
+    if (($rules -join ';').Length -gt 1800) {
+        $rules = @(Expand-BypassDomains @($script:Config.routing.directDomains)) + @('*.cn')
+    }
+    return @($rules | Sort-Object -Unique)
+}
+
+function Get-NoProxyRules {
+    $rules = @('localhost', '127.0.0.1', '::1') + @(Get-DirectDomains)
+    foreach ($suffix in @(Get-DirectSuffixes)) { $rules += '.' + $suffix }
+    return @($rules | Sort-Object -Unique)
 }
 
 function Expand-BypassDomains {
@@ -287,6 +319,80 @@ function Get-RegionName {
     return [string]$Ip.Country
 }
 
+function Get-PacUrl {
+    $port = 15238
+    if ($script:Config.routing.pacPort) { $port = [int]$script:Config.routing.pacPort }
+    return "http://127.0.0.1:$port/proxy.pac"
+}
+
+function Write-PacFile {
+    $proxy = [Uri](Resolve-ProxyUrl)
+    $direct = @(Get-DirectDomains)
+    $suffixes = @(Get-DirectSuffixes)
+    $proxied = @(Get-ProxyDomains)
+    $directJson = ConvertTo-Json -InputObject $direct -Compress
+    $suffixJson = ConvertTo-Json -InputObject $suffixes -Compress
+    $proxyJson = ConvertTo-Json -InputObject $proxied -Compress
+    $content = @"
+var directRules = $directJson;
+var suffixRules = $suffixJson;
+var proxyRules = $proxyJson;
+var directMap = Object.create(null);
+var proxyMap = Object.create(null);
+function index(map, rules) { for (var i = 0; i < rules.length; i++) map[rules[i]] = true; }
+index(directMap, directRules);
+index(directMap, suffixRules);
+index(proxyMap, proxyRules);
+function matches(map, host) {
+  var labels = host.split('.');
+  for (var i = 0; i < labels.length; i++) {
+    if (map[labels.slice(i).join('.')] === true) return true;
+  }
+  return false;
+}
+function FindProxyForURL(url, host) {
+  host = host.toLowerCase().replace(/\.$/, '');
+  if (isPlainHostName(host) || host === 'localhost' || host === '127.0.0.1' || host === '::1') return 'DIRECT';
+  if (matches(proxyMap, host)) return 'PROXY $($proxy.Host):$($proxy.Port)';
+  if (matches(directMap, host)) return 'DIRECT';
+  return 'PROXY $($proxy.Host):$($proxy.Port)';
+}
+"@
+    $path = Join-Path $StateDir 'aiguard.pac'
+    [IO.File]::WriteAllText($path, $content, (New-Object Text.UTF8Encoding $false))
+}
+
+function Test-PacHealth {
+    $port = [int]$script:Config.routing.pacPort
+    $response = Invoke-CurlText -Url "http://127.0.0.1:$port/health" -Direct -TimeoutSec 3
+    return $response -eq 'ok'
+}
+
+function Start-PacServer {
+    if (Test-PacHealth) { return }
+    $server = Join-Path $ScriptRoot 'modules\PacServer.ps1'
+    $port = [int]$script:Config.routing.pacPort
+    $args = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -RootDir "{1}" -Port {2}' -f $server, $ScriptRoot, $port
+    Start-Process powershell.exe -ArgumentList $args -WindowStyle Hidden | Out-Null
+    for ($i = 0; $i -lt 20; $i++) {
+        Start-Sleep -Milliseconds 250
+        if (Test-PacHealth) { return }
+    }
+    throw "本机 PAC 服务未能启动（127.0.0.1:$port）。请检查端口是否被占用。"
+}
+
+function Stop-PacServer {
+    $pidPath = Join-Path $StateDir 'pac-server.json'
+    if (Test-Path $pidPath) {
+        try {
+            $server = [IO.File]::ReadAllText($pidPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            $process = Get-CimInstance Win32_Process -Filter "ProcessId=$($server.pid)" -ErrorAction SilentlyContinue
+            if ($process -and $process.CommandLine -like '*PacServer.ps1*') { Stop-Process -Id $server.pid -Force -ErrorAction SilentlyContinue }
+        } catch { }
+        Remove-Item $pidPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Get-RoutingBackup {
     if (-not (Test-Path $RoutingBackupPath)) { return $null }
     try { return ([IO.File]::ReadAllText($RoutingBackupPath, [Text.Encoding]::UTF8) | ConvertFrom-Json) } catch { return $null }
@@ -300,7 +406,7 @@ function Get-RoutingStatus {
     $currentRules = @($settings.ProxyOverride -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     $missing = @()
     if ($active) {
-        foreach ($rule in @(Expand-BypassDomains $domains)) {
+        foreach ($rule in @(Get-SystemBypassRules)) {
             if ($currentRules -notcontains $rule) { $missing += $rule }
         }
     }
@@ -313,11 +419,17 @@ function Get-RoutingStatus {
     if (Test-Path $RouteTestPath) {
         try { $lastTest = [IO.File]::ReadAllText($RouteTestPath, [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { }
     }
+    $pacOk = $false
+    if ($active -and $settings.AutoConfigUrl -eq (Get-PacUrl)) { $pacOk = Test-PacHealth }
     return [pscustomobject]@{
         Enabled          = [bool]$active
-        Effective        = [bool]($active -and $missing.Count -eq 0)
+        Effective        = [bool]($active -and $missing.Count -eq 0 -and $pacOk)
+        PacUrl           = Get-PacUrl
+        PacOk            = $pacOk
         MissingRules     = $missing.Count
         Domains          = $domains
+        Suffixes         = @(Get-DirectSuffixes)
+        ProxyDomains     = @(Get-ProxyDomains)
         BuiltInDomains   = @($script:Config.routing.directDomains)
         CustomDomains    = @($script:Config.routing.customDomains)
         ProxyUrl         = $proxyUrl
@@ -344,15 +456,21 @@ function Enable-Routing {
             originalBypass     = $settings.ProxyOverride
             originalNoProxy    = [Environment]::GetEnvironmentVariable('NO_PROXY', 'User')
             originalNoProxyLow = [Environment]::GetEnvironmentVariable('no_proxy', 'User')
+            originalAutoConfig = $settings.AutoConfigUrl
         }
     }
+    if (-not $backup.PSObject.Properties['originalAutoConfig']) {
+        $backup | Add-Member -NotePropertyName originalAutoConfig -NotePropertyValue $settings.AutoConfigUrl
+    }
+    Write-PacFile
+    Start-PacServer
     $domains = @(Get-DirectDomains)
     $rules = @($settings.ProxyOverride -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     if ($backup.active -and $backup.managedRules) {
         $managed = @($backup.managedRules)
         $rules = @($rules | Where-Object { $managed -notcontains $_ })
     }
-    $newManaged = @(Expand-BypassDomains $domains)
+    $newManaged = @(Get-SystemBypassRules)
     $rules += $newManaged
     $rules = @($rules | Sort-Object -Unique)
     $proxyUrl = ConvertTo-ProxyUrl $script:Config.proxy.url
@@ -361,14 +479,21 @@ function Enable-Routing {
     Set-ItemProperty -Path $settings.Path -Name ProxyEnable -Value 1 -Type DWord
     Set-ItemProperty -Path $settings.Path -Name ProxyServer -Value ('{0}:{1}' -f $proxyUri.Host, $proxyUri.Port)
     Set-ItemProperty -Path $settings.Path -Name ProxyOverride -Value ($rules -join ';')
-    $noProxy = @(([Environment]::GetEnvironmentVariable('NO_PROXY', 'User') -split ',') + $domains | Where-Object { $_ } | ForEach-Object { $_.Trim() } | Sort-Object -Unique)
+    Set-ItemProperty -Path $settings.Path -Name AutoConfigURL -Value (Get-PacUrl)
+    $noProxyRules = @(Get-NoProxyRules)
+    if (($noProxyRules -join ',').Length -gt 30000) {
+        $noProxyRules = @('localhost', '127.0.0.1', '::1') + @($script:Config.routing.directDomains) + @($script:Config.routing.customDomains)
+        foreach ($suffix in @(Get-DirectSuffixes)) { $noProxyRules += '.' + $suffix }
+        Write-Log 'route-noproxy-compact' @{ reason = 'Windows environment variable length limit' }
+    }
+    $noProxy = @(([Environment]::GetEnvironmentVariable('NO_PROXY', 'User') -split ',') + $noProxyRules | Where-Object { $_ } | ForEach-Object { $_.Trim() } | Sort-Object -Unique)
     [Environment]::SetEnvironmentVariable('NO_PROXY', ($noProxy -join ','), 'User')
     [Environment]::SetEnvironmentVariable('no_proxy', ($noProxy -join ','), 'User')
     $backup.active = $true
     $backup | Add-Member -NotePropertyName managedRules -NotePropertyValue $newManaged -Force
     [IO.File]::WriteAllText($RoutingBackupPath, ($backup | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding $false))
     Update-ProxyNotifications
-    Write-Log 'route-enable' @{ domains = $domains.Count; proxy = $proxyUrl }
+    Write-Log 'route-enable' @{ domains = $domains.Count; suffixes = @(Get-DirectSuffixes).Count; proxyDomains = @(Get-ProxyDomains).Count; proxy = $proxyUrl }
 }
 
 function Disable-Routing {
@@ -376,11 +501,14 @@ function Disable-Routing {
     if (-not $backup) { return }
     $settings = Get-InternetSettings
     Set-ItemProperty -Path $settings.Path -Name ProxyOverride -Value ([string]$backup.originalBypass)
+    if ($backup.originalAutoConfig) { Set-ItemProperty -Path $settings.Path -Name AutoConfigURL -Value ([string]$backup.originalAutoConfig) }
+    else { Remove-ItemProperty -Path $settings.Path -Name AutoConfigURL -ErrorAction SilentlyContinue }
     [Environment]::SetEnvironmentVariable('NO_PROXY', $backup.originalNoProxy, 'User')
     [Environment]::SetEnvironmentVariable('no_proxy', $backup.originalNoProxyLow, 'User')
     $backup.active = $false
     $backup | Add-Member -NotePropertyName disabledAt -NotePropertyValue (Get-Date).ToString('o') -Force
     [IO.File]::WriteAllText($RoutingBackupPath, ($backup | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding $false))
+    Stop-PacServer
     Update-ProxyNotifications
     Write-Log 'route-disable' @{ restored = $true }
 }
@@ -710,7 +838,7 @@ function Build-LaunchArguments {
     $proxyUrl = Resolve-ProxyUrl
     $bypass = @('localhost', '127.0.0.1', '::1')
     $routing = Get-RoutingBackup
-    if ($routing -and $routing.active) { $bypass += @(Expand-BypassDomains @(Get-DirectDomains)) }
+    if ($routing -and $routing.active) { $bypass += @(Get-AppBypassRules) }
     $list = @(
         ("--proxy-server=" + $proxyUrl),
         ('--proxy-bypass-list="' + (@($bypass | Sort-Object -Unique) -join ';') + '"')
@@ -1236,7 +1364,7 @@ function Invoke-Status {
     try { $geoId = (Get-WinHomeLocation).GeoId } catch { }
     $routingStatus = Get-RoutingStatus
     if ($routingStatus.Enabled -and -not $routingStatus.Effective) { $totalWarn++ }
-    if ($routingStatus.Enabled -and $routingStatus.AutoConfigUrl) { $totalWarn++ }
+    if ($routingStatus.Enabled -and $routingStatus.AutoConfigUrl -and $routingStatus.AutoConfigUrl -ne $routingStatus.PacUrl) { $totalWarn++ }
 
     $payload = [ordered]@{
         generatedAt = (Get-Date).ToString('o')
@@ -1538,6 +1666,7 @@ function Invoke-RouteAction {
             $domain = Normalize-Domain $Domain
             $config = Get-Config
             $custom = @($config.routing.customDomains)
+            if (@(Get-ProxyDomains) -contains $domain) { throw "$domain 在海外代理名单中；如需改动请编辑 rules\proxy.txt。" }
             if (@(Get-DirectDomains) -contains $domain) { throw "$domain 已在直连名单中。" }
             $config.routing.customDomains = @($custom + $domain | Sort-Object -Unique)
             Save-Config $config
@@ -1622,9 +1751,11 @@ function Invoke-RouteTest {
     if (-not $routing.Enabled) { throw '请先启用智能分流，再执行测试。' }
     if (-not $routing.ProxyOk) { throw 'Veee 代理端口不可连接，请先启动 Veee。' }
     $domains = @(Get-DirectDomains)
+    $noProxy = @(Get-NoProxyRules)
     $results = @(
-        Test-RouteTarget -Name 'Kimi' -Url 'https://www.kimi.com/' -Expected 'DIRECT' -Proxy $routing.ProxyUrl -NoProxy $domains
-        Test-RouteTarget -Name 'Claude' -Url 'https://claude.ai/' -Expected 'PROXY' -Proxy $routing.ProxyUrl -NoProxy $domains
+        Test-RouteTarget -Name 'Kimi' -Url 'https://www.kimi.com/' -Expected 'DIRECT' -Proxy $routing.ProxyUrl -NoProxy $noProxy
+        Test-RouteTarget -Name 'Baidu' -Url 'https://www.baidu.com/' -Expected 'DIRECT' -Proxy $routing.ProxyUrl -NoProxy $noProxy
+        Test-RouteTarget -Name 'Claude' -Url 'https://claude.ai/' -Expected 'PROXY' -Proxy $routing.ProxyUrl -NoProxy $noProxy
     )
     $payload = [pscustomobject]@{
         At         = (Get-Date).ToString('o')
@@ -1636,7 +1767,7 @@ function Invoke-RouteTest {
     $json = $payload | ConvertTo-Json -Depth 7
     [IO.File]::WriteAllText($RouteTestPath, $json, (New-Object Text.UTF8Encoding $false))
     if ($StatusFile) { [IO.File]::WriteAllText($StatusFile, $json, (New-Object Text.UTF8Encoding $false)) }
-    Write-Log 'route-test' @{ ok = $payload.Ok; kimi = $results[0].SystemRoute; claude = $results[1].SystemRoute }
+    Write-Log 'route-test' @{ ok = $payload.Ok; kimi = $results[0].SystemRoute; claude = @($results | Where-Object Name -eq 'Claude')[0].SystemRoute }
     if ($payload.Ok) { return 0 } else { return 4 }
 }
 
