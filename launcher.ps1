@@ -1,19 +1,22 @@
 ﻿#requires -Version 5.1
 [CmdletBinding()]
 param(
-    [ValidateSet('menu', 'launch', 'doctor', 'status', 'align', 'restore', 'lock-install', 'lock-remove', 'trust-ip', 'logs', 'install-shortcuts', 'open-config')]
+    [ValidateSet('menu', 'launch', 'doctor', 'status', 'align', 'restore', 'lock-install', 'lock-remove', 'trust-ip', 'trust-region', 'route-enable', 'route-disable', 'route-add', 'route-remove', 'route-test', 'proxy-save', 'logs', 'install-shortcuts', 'open-config')]
     [string]$Action = 'menu',
 
     [ValidateSet('claude', 'codex')]
     [string]$App,
 
     [switch]$AcceptNewIp,
+    [switch]$AcceptNewRegion,
     [switch]$AllowSystemMismatch,
     [switch]$NonInteractive,
     [switch]$PauseOnExit,
     [switch]$Force,
     [switch]$CloseRunning,
     [string]$StatusFile,
+    [string]$Domain,
+    [string]$ProxyUrl,
     [int]$MaxAge = 0
 )
 
@@ -25,6 +28,8 @@ $StateDir = Join-Path $ScriptRoot 'state'
 $LogDir = Join-Path $ScriptRoot 'logs'
 $StatePath = Join-Path $StateDir 'state.json'
 $BackupPath = Join-Path $StateDir 'system-backup.json'
+$RoutingBackupPath = Join-Path $StateDir 'routing-backup.json'
+$RouteTestPath = Join-Path $StateDir 'route-test.json'
 $LogPath = Join-Path $LogDir 'guard.jsonl'
 $Curl = Join-Path $env:SystemRoot 'System32\curl.exe'
 $script:Config = $null
@@ -46,7 +51,7 @@ function Show-Banner {
     try { Clear-Host } catch { }
     Write-Host '============================================================' -ForegroundColor DarkCyan
     Write-Host '  AI 环境守卫  ·  Claude / Codex 桌面端' -ForegroundColor Cyan
-    Write-Host '  IP 锁定 · DNS 校验 · 时区对齐 · WebRTC 防泄漏 · 审计' -ForegroundColor DarkGray
+    Write-Host '  地区一致 · 智能分流 · DNS 校验 · 时区对齐 · WebRTC 防泄漏' -ForegroundColor DarkGray
     Write-Host '============================================================' -ForegroundColor DarkCyan
     Write-Host ''
 }
@@ -169,6 +174,217 @@ function Test-TcpPort {
     }
 }
 
+function Get-InternetSettings {
+    $path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+    $p = Get-ItemProperty -Path $path -ErrorAction SilentlyContinue
+    return [pscustomobject]@{
+        Path          = $path
+        ProxyEnable   = [int]$p.ProxyEnable
+        ProxyServer   = [string]$p.ProxyServer
+        ProxyOverride = [string]$p.ProxyOverride
+        AutoConfigUrl = [string]$p.AutoConfigURL
+    }
+}
+
+function Save-Config {
+    param($Config)
+    $json = $Config | ConvertTo-Json -Depth 10
+    [IO.File]::WriteAllText($ConfigPath, $json, (New-Object Text.UTF8Encoding $false))
+    $script:Config = $Config
+}
+
+function ConvertTo-ProxyUrl {
+    param([string]$Value)
+    if (-not $Value) { return $null }
+    $server = $Value.Trim()
+    if ($server.Contains(';')) {
+        $parts = @($server -split ';' | Where-Object { $_ })
+        $preferred = $parts | Where-Object { $_ -match '^https=' } | Select-Object -First 1
+        if (-not $preferred) { $preferred = $parts | Where-Object { $_ -match '^http=' } | Select-Object -First 1 }
+        if ($preferred) { $server = ($preferred -replace '^https?=', '') } else { $server = $parts[0] }
+    }
+    if ($server -notmatch '^[a-zA-Z][a-zA-Z0-9+.-]*://') { $server = 'http://' + $server }
+    try {
+        $uri = [Uri]$server
+        if (-not $uri.Host -or $uri.Port -le 0) { return $null }
+        return $uri.AbsoluteUri.TrimEnd('/')
+    } catch { return $null }
+}
+
+function Resolve-ProxyUrl {
+    $configured = ConvertTo-ProxyUrl $script:Config.proxy.url
+    $system = ConvertTo-ProxyUrl (Get-InternetSettings).ProxyServer
+    foreach ($candidate in @($configured, $system)) {
+        if (-not $candidate) { continue }
+        $uri = [Uri]$candidate
+        if (Test-TcpPort -HostName $uri.Host -Port $uri.Port -TimeoutMs 900) { return $candidate }
+    }
+    return $configured
+}
+
+function Update-ProxyNotifications {
+    if (-not ('WinInet' -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class WinInet {
+    [DllImport("wininet.dll", SetLastError=true)]
+    public static extern bool InternetSetOption(IntPtr hInternet, int option, IntPtr buffer, int length);
+    public static void Refresh() {
+        InternetSetOption(IntPtr.Zero, 39, IntPtr.Zero, 0);
+        InternetSetOption(IntPtr.Zero, 37, IntPtr.Zero, 0);
+    }
+}
+"@
+    }
+    [WinInet]::Refresh()
+}
+
+function Normalize-Domain {
+    param([string]$Value)
+    if (-not $Value) { throw '请输入域名。' }
+    $hostName = $Value.Trim().ToLowerInvariant()
+    if ($hostName -match '^[a-z]+://') {
+        try { $hostName = ([Uri]$hostName).IdnHost } catch { throw '域名格式不正确。' }
+    }
+    $hostName = $hostName.Trim().TrimEnd('.').TrimStart('*.').TrimStart('.')
+    if ($hostName -notmatch '^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$') {
+        throw '请输入有效域名，例如 kimi.com，不要带路径。'
+    }
+    return $hostName
+}
+
+function Get-DirectDomains {
+    $domains = @()
+    if ($script:Config.routing) {
+        $domains += @($script:Config.routing.directDomains)
+        $domains += @($script:Config.routing.customDomains)
+    }
+    return @($domains | Where-Object { $_ } | ForEach-Object { Normalize-Domain $_ } | Sort-Object -Unique)
+}
+
+function Expand-BypassDomains {
+    param([string[]]$Domains)
+    $items = @('localhost', '127.0.0.1', '::1', '<local>')
+    foreach ($domain in $Domains) {
+        $items += $domain
+        $items += ('*.' + $domain)
+    }
+    return @($items | Sort-Object -Unique)
+}
+
+function Get-RegionKey {
+    param($Ip)
+    if (-not $Ip) { return '' }
+    if ($Ip.Region) { return ('{0}|{1}' -f $Ip.Country, $Ip.Region) }
+    return [string]$Ip.Country
+}
+
+function Get-RegionName {
+    param($Ip)
+    if (-not $Ip) { return '未知地区' }
+    if ($Ip.Region) { return ('{0}, {1}' -f $Ip.Region, $Ip.Country) }
+    return [string]$Ip.Country
+}
+
+function Get-RoutingBackup {
+    if (-not (Test-Path $RoutingBackupPath)) { return $null }
+    try { return ([IO.File]::ReadAllText($RoutingBackupPath, [Text.Encoding]::UTF8) | ConvertFrom-Json) } catch { return $null }
+}
+
+function Get-RoutingStatus {
+    $settings = Get-InternetSettings
+    $backup = Get-RoutingBackup
+    $active = $backup -and [bool]$backup.active
+    $domains = @(Get-DirectDomains)
+    $currentRules = @($settings.ProxyOverride -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $missing = @()
+    if ($active) {
+        foreach ($rule in @(Expand-BypassDomains $domains)) {
+            if ($currentRules -notcontains $rule) { $missing += $rule }
+        }
+    }
+    $proxyUrl = Resolve-ProxyUrl
+    $proxyUri = if ($proxyUrl) { [Uri]$proxyUrl } else { $null }
+    $proxyOk = $false
+    if ($proxyUri) { $proxyOk = Test-TcpPort -HostName $proxyUri.Host -Port $proxyUri.Port -TimeoutMs 1200 }
+    $veee = @(Get-Process -Name 'Veee' -ErrorAction SilentlyContinue)
+    $lastTest = $null
+    if (Test-Path $RouteTestPath) {
+        try { $lastTest = [IO.File]::ReadAllText($RouteTestPath, [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { }
+    }
+    return [pscustomobject]@{
+        Enabled          = [bool]$active
+        Effective        = [bool]($active -and $missing.Count -eq 0)
+        MissingRules     = $missing.Count
+        Domains          = $domains
+        BuiltInDomains   = @($script:Config.routing.directDomains)
+        CustomDomains    = @($script:Config.routing.customDomains)
+        ProxyUrl         = $proxyUrl
+        ConfiguredUrl    = [string]$script:Config.proxy.url
+        SocksUrl         = [string]$script:Config.proxy.socksUrl
+        ProxyOk          = $proxyOk
+        VeeeRunning      = ($veee.Count -gt 0)
+        VeeeProcesses    = $veee.Count
+        SystemProxy      = $settings.ProxyServer
+        SystemProxyOn    = ($settings.ProxyEnable -eq 1)
+        AutoConfigUrl    = $settings.AutoConfigUrl
+        BypassCount      = $currentRules.Count
+        LastTest         = $lastTest
+    }
+}
+
+function Enable-Routing {
+    $settings = Get-InternetSettings
+    $backup = Get-RoutingBackup
+    if (-not $backup -or -not $backup.active) {
+        $backup = [pscustomobject]@{
+            active             = $true
+            capturedAt         = (Get-Date).ToString('o')
+            originalBypass     = $settings.ProxyOverride
+            originalNoProxy    = [Environment]::GetEnvironmentVariable('NO_PROXY', 'User')
+            originalNoProxyLow = [Environment]::GetEnvironmentVariable('no_proxy', 'User')
+        }
+    }
+    $domains = @(Get-DirectDomains)
+    $rules = @($settings.ProxyOverride -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($backup.active -and $backup.managedRules) {
+        $managed = @($backup.managedRules)
+        $rules = @($rules | Where-Object { $managed -notcontains $_ })
+    }
+    $newManaged = @(Expand-BypassDomains $domains)
+    $rules += $newManaged
+    $rules = @($rules | Sort-Object -Unique)
+    $proxyUrl = ConvertTo-ProxyUrl $script:Config.proxy.url
+    if (-not $proxyUrl) { throw '代理地址无效。' }
+    $proxyUri = [Uri]$proxyUrl
+    Set-ItemProperty -Path $settings.Path -Name ProxyEnable -Value 1 -Type DWord
+    Set-ItemProperty -Path $settings.Path -Name ProxyServer -Value ('{0}:{1}' -f $proxyUri.Host, $proxyUri.Port)
+    Set-ItemProperty -Path $settings.Path -Name ProxyOverride -Value ($rules -join ';')
+    $noProxy = @(([Environment]::GetEnvironmentVariable('NO_PROXY', 'User') -split ',') + $domains | Where-Object { $_ } | ForEach-Object { $_.Trim() } | Sort-Object -Unique)
+    [Environment]::SetEnvironmentVariable('NO_PROXY', ($noProxy -join ','), 'User')
+    [Environment]::SetEnvironmentVariable('no_proxy', ($noProxy -join ','), 'User')
+    $backup.active = $true
+    $backup | Add-Member -NotePropertyName managedRules -NotePropertyValue $newManaged -Force
+    [IO.File]::WriteAllText($RoutingBackupPath, ($backup | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding $false))
+    Update-ProxyNotifications
+    Write-Log 'route-enable' @{ domains = $domains.Count; proxy = $proxyUrl }
+}
+
+function Disable-Routing {
+    $backup = Get-RoutingBackup
+    if (-not $backup) { return }
+    $settings = Get-InternetSettings
+    Set-ItemProperty -Path $settings.Path -Name ProxyOverride -Value ([string]$backup.originalBypass)
+    [Environment]::SetEnvironmentVariable('NO_PROXY', $backup.originalNoProxy, 'User')
+    [Environment]::SetEnvironmentVariable('no_proxy', $backup.originalNoProxyLow, 'User')
+    $backup.active = $false
+    $backup | Add-Member -NotePropertyName disabledAt -NotePropertyValue (Get-Date).ToString('o') -Force
+    [IO.File]::WriteAllText($RoutingBackupPath, ($backup | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding $false))
+    Update-ProxyNotifications
+    Write-Log 'route-disable' @{ restored = $true }
+}
+
 function Test-Admin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = New-Object Security.Principal.WindowsPrincipal($id)
@@ -212,10 +428,15 @@ function Invoke-CurlText {
         $curlArgs += @('--proxy', $Proxy)
     }
     $curlArgs += $Url
-    $out = & $script:Curl @curlArgs 2>$null
-    if ($LASTEXITCODE -ne 0) {
-        return $null
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & $script:Curl @curlArgs 2>$null
+        $curlExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousPreference
     }
+    if ($curlExit -ne 0) { return $null }
     if ($out -is [array]) {
         return ($out -join "`n")
     }
@@ -332,17 +553,18 @@ function Get-DnsInfo {
 
 function Get-ClockSkew {
     param([string]$Proxy)
-    $headers = Invoke-CurlText -Url 'https://ipinfo.io/json' -Proxy $Proxy -HeadersOnly
-    if (-not $headers) { return $null }
-    $line = ($headers -split "`r?`n" | Where-Object { $_ -match '^Date:' } | Select-Object -First 1)
-    if (-not $line) { return $null }
-    $value = ($line -replace '^Date:\s*', '').Trim()
-    try {
-        $server = [DateTimeOffset]::Parse($value, [Globalization.CultureInfo]::InvariantCulture)
-        return [int][math]::Round(($server - [DateTimeOffset]::UtcNow).TotalSeconds)
-    } catch {
-        return $null
+    foreach ($url in @('https://ipinfo.io/json', 'https://ipwho.is/', 'https://www.cloudflare.com/')) {
+        $headers = Invoke-CurlText -Url $url -Proxy $Proxy -HeadersOnly
+        if (-not $headers) { continue }
+        $line = ($headers -split "`r?`n" | Where-Object { $_ -match '^Date:' } | Select-Object -First 1)
+        if (-not $line) { continue }
+        $value = ($line -replace '^Date:\s*', '').Trim()
+        try {
+            $server = [DateTimeOffset]::Parse($value, [Globalization.CultureInfo]::InvariantCulture)
+            return [int][math]::Round(($server - [DateTimeOffset]::UtcNow).TotalSeconds)
+        } catch { }
     }
+    return $null
 }
 
 # ---------------------------------------------------------------------------
@@ -485,9 +707,13 @@ function Start-App {
 }
 
 function Build-LaunchArguments {
+    $proxyUrl = Resolve-ProxyUrl
+    $bypass = @('localhost', '127.0.0.1', '::1')
+    $routing = Get-RoutingBackup
+    if ($routing -and $routing.active) { $bypass += @(Expand-BypassDomains @(Get-DirectDomains)) }
     $list = @(
-        ("--proxy-server=" + $script:Config.proxy.url),
-        '--proxy-bypass-list=localhost;127.0.0.1;::1'
+        ("--proxy-server=" + $proxyUrl),
+        ('--proxy-bypass-list="' + (@($bypass | Sort-Object -Unique) -join ';') + '"')
     )
     foreach ($s in @($script:Config.launch.extraSwitches)) {
         if ($s) { $list += [string]$s }
@@ -511,6 +737,7 @@ function Get-EnvironmentProbe {
                 if ($age -ge 0 -and $age -lt $MaxAge) {
                     return [pscustomobject]@{
                         ProxyOk = [bool]$cached.ProxyOk
+                        ProxyUrl = if ($cached.ProxyUrl) { $cached.ProxyUrl } else { [string]$script:Config.proxy.url }
                         Ip      = $cached.Ip
                         Fraud   = $cached.Fraud
                         Dns     = $cached.Dns
@@ -523,10 +750,11 @@ function Get-EnvironmentProbe {
         } catch { }
     }
 
-    $proxyUrl = $script:Config.proxy.url
+    $proxyUrl = Resolve-ProxyUrl
     $proxyUri = [Uri]$proxyUrl
     $probe = [pscustomobject]@{
         ProxyOk = Test-TcpPort -HostName $proxyUri.Host -Port $proxyUri.Port -TimeoutMs 1800
+        ProxyUrl = $proxyUrl
         Ip      = $null
         Fraud   = $null
         Dns     = $null
@@ -548,6 +776,7 @@ function Get-EnvironmentProbe {
         $payload = [ordered]@{
             At      = (Get-Date).ToString('o')
             ProxyOk = $probe.ProxyOk
+            ProxyUrl = $probe.ProxyUrl
             Ip      = $probe.Ip
             Fraud   = $probe.Fraud
             Dns     = $probe.Dns
@@ -564,7 +793,7 @@ function Invoke-Preflight {
     param($AppInfo, [switch]$Doctor, $Probe)
 
     $checks = New-Object System.Collections.ArrayList
-    $proxyUrl = $script:Config.proxy.url
+    $proxyUrl = if ($Probe -and $Probe.ProxyUrl) { [string]$Probe.ProxyUrl } else { Resolve-ProxyUrl }
     $proxyUri = [Uri]$proxyUrl
     if ($null -ne $Probe) {
         $proxyOk = [bool]$Probe.ProxyOk
@@ -657,21 +886,32 @@ function Invoke-Preflight {
     $state = Get-State
     $trusted = $state.trustedIps[$AppInfo.Key]
     $ipChanged = $false
+    $regionChanged = $false
     if ($ip) {
-        if ($trusted -and $trusted.ip -ne $ip.Ip) {
-            $ipChanged = $true
-            $detail = "上次 {0}，本次 {1}（{2}, {3}）" -f $trusted.ip, $ip.Ip, $ip.City, $ip.Country
-            if ($AcceptNewIp) {
-                [void]$checks.Add([pscustomobject]@{ Name = 'IP 锁定'; Status = 'WARN'; Detail = ($detail + '；已按 -AcceptNewIp 接受') })
+        $regionKey = Get-RegionKey $ip
+        $regionName = Get-RegionName $ip
+        $trustedRegion = ''
+        if ($trusted) {
+            if ($trusted.regionKey) { $trustedRegion = [string]$trusted.regionKey }
+            elseif ($trusted.region -and $trusted.country) { $trustedRegion = ('{0}|{1}' -f $trusted.country, $trusted.region) }
+            elseif ($trusted.country) { $trustedRegion = [string]$trusted.country }
+        }
+        $sameRegion = if ($trusted -and ($trusted.regionKey -or $trusted.region)) { $trustedRegion -eq $regionKey } elseif ($trusted) { $trusted.country -eq $ip.Country } else { $true }
+        if ($trustedRegion -and -not $sameRegion) {
+            $regionChanged = $true
+            $detail = "上次地区 {0}，本次 {1}；当前 IP {2}" -f $(if ($trusted.region) { "$($trusted.region), $($trusted.country)" } else { $trusted.country }), $regionName, $ip.Ip
+            if ($AcceptNewRegion -or $AcceptNewIp) {
+                [void]$checks.Add([pscustomobject]@{ Name = '地区一致'; Status = 'WARN'; Detail = ($detail + '；已确认接受新地区') })
             } elseif ($NonInteractive) {
-                [void]$checks.Add([pscustomobject]@{ Name = 'IP 锁定'; Status = 'FAIL'; Detail = ($detail + '；非交互模式不会自动接受') })
+                [void]$checks.Add([pscustomobject]@{ Name = '地区一致'; Status = 'FAIL'; Detail = ($detail + '；跨地区启动需要确认') })
             } else {
-                [void]$checks.Add([pscustomobject]@{ Name = 'IP 锁定'; Status = 'WARN'; Detail = ($detail + '；启动前需确认') })
+                [void]$checks.Add([pscustomobject]@{ Name = '地区一致'; Status = 'WARN'; Detail = ($detail + '；启动前需确认') })
             }
         } elseif ($trusted) {
-            [void]$checks.Add([pscustomobject]@{ Name = 'IP 锁定'; Status = 'PASS'; Detail = ("与上次一致：{0}" -f $trusted.ip) })
+            $ipNote = if ($trusted.ip -ne $ip.Ip) { '；IP 已变化，按地区策略自动允许' } else { '' }
+            [void]$checks.Add([pscustomobject]@{ Name = '地区一致'; Status = 'PASS'; Detail = ("{0}{1}" -f $regionName, $ipNote) })
         } else {
-            [void]$checks.Add([pscustomobject]@{ Name = 'IP 锁定'; Status = 'INFO'; Detail = '首次运行，启动成功后记录当前 IP' })
+            [void]$checks.Add([pscustomobject]@{ Name = '地区一致'; Status = 'INFO'; Detail = ("首次运行，启动成功后记录 {0}；同地区 IP 可自由变化" -f $regionName) })
         }
     }
 
@@ -723,7 +963,7 @@ function Invoke-Preflight {
     if ($rules.Count -gt 0) {
         [void]$checks.Add([pscustomobject]@{ Name = '网络锁'; Status = 'INFO'; Detail = ("已安装 {0} 条规则（可选）" -f $rules.Count) })
     } else {
-        [void]$checks.Add([pscustomobject]@{ Name = '网络锁'; Status = 'INFO'; Detail = '未安装（可选，严格模式建议安装）' })
+        [void]$checks.Add([pscustomobject]@{ Name = '网络锁'; Status = 'INFO'; Detail = '未安装（可选，默认无需开启）' })
     }
 
     if ($Doctor) {
@@ -740,6 +980,7 @@ function Invoke-Preflight {
         Dns       = $dns
         Skew      = $skew
         IpChanged = $ipChanged
+        RegionChanged = $regionChanged
         Trusted   = $trusted
         Running   = $running
         Failures  = @($checks | Where-Object { $_.Status -eq 'FAIL' })
@@ -788,18 +1029,18 @@ function Invoke-Launch {
         Write-Host ("有 {0} 项警告，请留意。" -f $pre.Warnings.Count) -ForegroundColor Yellow
     }
 
-    if ($pre.IpChanged -and -not $AcceptNewIp) {
+    if ($pre.RegionChanged -and -not $AcceptNewRegion -and -not $AcceptNewIp) {
         if ($NonInteractive) {
-            Write-Host '出口 IP 已变化，非交互模式拒绝启动。' -ForegroundColor Red
+            Write-Host '出口地区已变化，非交互模式拒绝启动。' -ForegroundColor Red
             return 3
         }
         Write-Host ''
-        Write-Host '出口 IP 已变化。同账号频繁换 IP 是主要封号风险之一。' -ForegroundColor Yellow
-        Write-Host ("上次：{0}    本次：{1}（{2}, {3}）" -f $pre.Trusted.ip, $pre.Ip.Ip, $pre.Ip.City, $pre.Ip.Country) -ForegroundColor Yellow
-        $answer = Read-Host '确认这是你的固定节点，输入 TRUST 继续；直接回车中止'
+        Write-Host '出口地区已变化。同地区换 IP 会自动允许，跨国家或州/省才需要确认。' -ForegroundColor Yellow
+        Write-Host ("上次：{0}    本次：{1}（{2}）" -f $pre.Trusted.country, $pre.Ip.Region, $pre.Ip.Country) -ForegroundColor Yellow
+        $answer = Read-Host '确认切换到新地区，输入 TRUST 继续；直接回车中止'
         if ($answer -ne 'TRUST') {
             Write-Host '已中止。' -ForegroundColor Red
-            Write-Log 'launch-abort-ip' @{ app = $AppKey; old = $pre.Trusted.ip; new = $pre.Ip.Ip }
+            Write-Log 'launch-abort-region' @{ app = $AppKey; old = $pre.Trusted.country; new = $pre.Ip.Country; region = $pre.Ip.Region }
             return 3
         }
     }
@@ -867,6 +1108,9 @@ function Invoke-Launch {
         $state.trustedIps[$AppKey] = [pscustomobject]@{
             ip        = $pre.Ip.Ip
             country   = $pre.Ip.Country
+            region    = $pre.Ip.Region
+            regionKey = Get-RegionKey $pre.Ip
+            city      = $pre.Ip.City
             timezone  = $pre.Ip.Timezone
             trustedAt = (Get-Date).ToString('o')
         }
@@ -880,6 +1124,7 @@ function Invoke-Launch {
         pid      = $procId
         ip       = $ipValue
         country  = if ($pre.Ip) { $pre.Ip.Country } else { '' }
+        region   = if ($pre.Ip) { $pre.Ip.Region } else { '' }
         timezone = if ($pre.Ip) { $pre.Ip.Timezone } else { '' }
         version  = $appInfo.Version
         systemTz = (Get-TimeZone).Id
@@ -949,13 +1194,19 @@ function Invoke-Status {
             running     = 0
             lastVersion = $state.lastVersions[$key]
             trustedIp   = $null
+            trustedRegion = ''
             ipChanged   = $false
+            regionChanged = $false
             failures    = 0
             warnings    = 0
             checks      = @()
             error       = $null
         }
-        if ($state.trustedIps[$key]) { $entry.trustedIp = $state.trustedIps[$key].ip }
+        if ($state.trustedIps[$key]) {
+            $entry.trustedIp = $state.trustedIps[$key].ip
+            $trustedEntry = $state.trustedIps[$key]
+            $entry.trustedRegion = if ($trustedEntry.region) { "$($trustedEntry.region), $($trustedEntry.country)" } else { [string]$trustedEntry.country }
+        }
         try {
             $appInfo = Get-AppInfo -AppKey $key
             $entry.installed = $true
@@ -968,6 +1219,7 @@ function Invoke-Status {
             $entry.failures = @($pre.Failures).Count
             $entry.warnings = @($pre.Warnings).Count
             $entry.ipChanged = [bool]$pre.IpChanged
+            $entry.regionChanged = [bool]$pre.RegionChanged
         } catch {
             $entry.error = $_.Exception.Message
             $entry.failures = 1
@@ -982,13 +1234,18 @@ function Invoke-Status {
 
     $geoId = $null
     try { $geoId = (Get-WinHomeLocation).GeoId } catch { }
+    $routingStatus = Get-RoutingStatus
+    if ($routingStatus.Enabled -and -not $routingStatus.Effective) { $totalWarn++ }
+    if ($routingStatus.Enabled -and $routingStatus.AutoConfigUrl) { $totalWarn++ }
 
     $payload = [ordered]@{
         generatedAt = (Get-Date).ToString('o')
         proxy       = [ordered]@{
-            url = $script:Config.proxy.url
+            url = if ($probe.ProxyUrl) { $probe.ProxyUrl } else { $script:Config.proxy.url }
+            configuredUrl = $script:Config.proxy.url
             ok  = [bool]$probe.ProxyOk
         }
+        routing     = $routingStatus
         ip          = $probe.Ip
         fraud       = $probe.Fraud
         dns         = $probe.Dns
@@ -1232,8 +1489,9 @@ function Invoke-LockRemove {
 
 function Invoke-TrustIp {
     Show-Banner
-    Write-Host '信任当前出口 IP' -ForegroundColor Cyan
-    $ip = Get-IpInfo -Proxy $script:Config.proxy.url
+    Write-Host '记录当前出口地区' -ForegroundColor Cyan
+    $proxyUrl = Resolve-ProxyUrl
+    $ip = Get-IpInfo -Proxy $proxyUrl
     if (-not $ip) {
         Write-Host '无法通过代理读取 IP，请检查代理。' -ForegroundColor Red
         return 2
@@ -1242,11 +1500,11 @@ function Invoke-TrustIp {
         Write-Host ("当前 IP {0} · {1} · {2} 不符合要求。" -f $ip.Ip, $ip.Country, $ip.Timezone) -ForegroundColor Red
         return 2
     }
-    Write-Host ("当前 IP：{0} · {1}, {2} · {3}" -f $ip.Ip, $ip.City, $ip.Country, $ip.Timezone) -ForegroundColor White
+    Write-Host ("当前出口：{0} · {1} · {2}" -f $ip.Ip, (Get-RegionName $ip), $ip.Timezone) -ForegroundColor White
     if ($Force) {
-        Write-Host '已按 -Force 接受当前 IP。' -ForegroundColor Yellow
+        Write-Host '已按 -Force 接受当前地区。' -ForegroundColor Yellow
     } else {
-        $answer = Read-Host '确认把这个 IP 设为新的可信 IP？输入 TRUST 继续'
+        $answer = Read-Host '确认把当前国家与州/省设为可信地区？输入 TRUST 继续'
         if ($answer -ne 'TRUST') {
             Write-Host '已取消。' -ForegroundColor Yellow
             return 3
@@ -1257,14 +1515,126 @@ function Invoke-TrustIp {
         $state.trustedIps[$key] = [pscustomobject]@{
             ip        = $ip.Ip
             country   = $ip.Country
+            region    = $ip.Region
+            regionKey = Get-RegionKey $ip
+            city      = $ip.City
             timezone  = $ip.Timezone
             trustedAt = (Get-Date).ToString('o')
         }
     }
     Save-State -State $state
-    Write-Log 'trust-ip' @{ ip = $ip.Ip; country = $ip.Country; timezone = $ip.Timezone }
-    Write-Host '已更新。' -ForegroundColor Green
+    Write-Log 'trust-region' @{ ip = $ip.Ip; country = $ip.Country; region = $ip.Region; timezone = $ip.Timezone }
+    Write-Host '已更新可信地区。之后同地区换 IP 不需要再次确认。' -ForegroundColor Green
     return 0
+}
+
+function Invoke-RouteAction {
+    param([string]$RouteAction)
+    switch ($RouteAction) {
+        'route-enable' { Enable-Routing }
+        'route-disable' { Disable-Routing }
+        'route-add' {
+            $domain = Normalize-Domain $Domain
+            $config = Get-Config
+            $custom = @($config.routing.customDomains)
+            if (@(Get-DirectDomains) -contains $domain) { throw "$domain 已在直连名单中。" }
+            $config.routing.customDomains = @($custom + $domain | Sort-Object -Unique)
+            Save-Config $config
+            if ((Get-RoutingStatus).Enabled) { Enable-Routing }
+            Write-Log 'route-add' @{ domain = $domain }
+        }
+        'route-remove' {
+            $domain = Normalize-Domain $Domain
+            $config = Get-Config
+            $custom = @($config.routing.customDomains)
+            if ($custom -notcontains $domain) { throw '只能移除自定义域名；内置域名可在 config.json 中调整。' }
+            $config.routing.customDomains = @($custom | Where-Object { $_ -ne $domain })
+            Save-Config $config
+            if ((Get-RoutingStatus).Enabled) { Enable-Routing }
+            Write-Log 'route-remove' @{ domain = $domain }
+        }
+    }
+    return 0
+}
+
+function Invoke-ProxySave {
+    $url = ConvertTo-ProxyUrl $ProxyUrl
+    if (-not $url) { throw '代理地址无效。' }
+    $uri = [Uri]$url
+    if ($uri.Host -notin @('127.0.0.1', 'localhost', '::1')) { throw '为避免流量被转发到未知设备，只允许本机代理地址。' }
+    if ($uri.Scheme -notin @('http', 'https')) { throw 'HTTP 代理端口应使用 http:// 或 https://。' }
+    $config = Get-Config
+    $config.proxy.url = $url
+    Save-Config $config
+    foreach ($name in @('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy')) {
+        [Environment]::SetEnvironmentVariable($name, $url, 'User')
+    }
+    $settings = Get-InternetSettings
+    if ((Get-RoutingStatus).Enabled) {
+        Set-ItemProperty -Path $settings.Path -Name ProxyEnable -Value 1 -Type DWord
+        Set-ItemProperty -Path $settings.Path -Name ProxyServer -Value ('{0}:{1}' -f $uri.Host, $uri.Port)
+        Enable-Routing
+    }
+    Update-ProxyNotifications
+    Write-Log 'proxy-save' @{ proxy = $url; reachable = (Test-TcpPort -HostName $uri.Host -Port $uri.Port -TimeoutMs 1200) }
+    return 0
+}
+
+function Test-RouteTarget {
+    param([string]$Name, [string]$Url, [string]$Expected, [string]$Proxy, [string[]]$NoProxy)
+    $uri = [Uri]$Url
+    $systemRoute = 'UNKNOWN'
+    try {
+        $systemProxy = [System.Net.WebRequest]::GetSystemWebProxy()
+        $resolved = $systemProxy.GetProxy($uri)
+        $systemRoute = if ($resolved -eq $uri) { 'DIRECT' } else { 'PROXY' }
+    } catch { }
+
+    $oldNoProxy = $env:NO_PROXY
+    $oldNoProxyLow = $env:no_proxy
+    $env:NO_PROXY = ($NoProxy -join ',')
+    $env:no_proxy = $env:NO_PROXY
+    $code = ''
+    try {
+        $code = & $script:Curl -sS -o NUL --max-time 20 --proxy $Proxy -w '%{http_code}' $Url 2>$null
+        $curlExit = $LASTEXITCODE
+    } finally {
+        $env:NO_PROXY = $oldNoProxy
+        $env:no_proxy = $oldNoProxyLow
+    }
+    $actual = if ($systemRoute -ne 'UNKNOWN') { $systemRoute } elseif ($curlExit -eq 0) { $Expected } else { 'UNKNOWN' }
+    return [pscustomobject]@{
+        Name       = $Name
+        Url        = $Url
+        Expected   = $Expected
+        SystemRoute = $systemRoute
+        HttpCode   = [string]$code
+        Reachable  = ($curlExit -eq 0)
+        Ok         = ($systemRoute -eq $Expected -and $curlExit -eq 0)
+    }
+}
+
+function Invoke-RouteTest {
+    $routing = Get-RoutingStatus
+    if (-not $routing.Enabled) { throw '请先启用智能分流，再执行测试。' }
+    if (-not $routing.ProxyOk) { throw 'Veee 代理端口不可连接，请先启动 Veee。' }
+    $domains = @(Get-DirectDomains)
+    $results = @(
+        Test-RouteTarget -Name 'Kimi' -Url 'https://www.kimi.com/' -Expected 'DIRECT' -Proxy $routing.ProxyUrl -NoProxy $domains
+        Test-RouteTarget -Name 'Claude' -Url 'https://claude.ai/' -Expected 'PROXY' -Proxy $routing.ProxyUrl -NoProxy $domains
+    )
+    $payload = [pscustomobject]@{
+        At         = (Get-Date).ToString('o')
+        Ok         = (@($results | Where-Object { -not $_.Ok }).Count -eq 0)
+        Results    = $results
+        Proxy      = $routing.ProxyUrl
+        DirectDomains = $domains.Count
+    }
+    $json = $payload | ConvertTo-Json -Depth 7
+    [IO.File]::WriteAllText($RouteTestPath, $json, (New-Object Text.UTF8Encoding $false))
+    if ($StatusFile) { [IO.File]::WriteAllText($StatusFile, $json, (New-Object Text.UTF8Encoding $false)) }
+    Write-Log 'route-test' @{ ok = $payload.Ok; kimi = $results[0].SystemRoute; claude = $results[1].SystemRoute }
+    if ($payload.Ok) { return 0 } else { return 4 }
 }
 
 function Invoke-ShowLogs {
@@ -1316,7 +1686,7 @@ function Invoke-InstallShortcuts {
         $sc.Arguments = '"' + $vbs + '"'
         $sc.WorkingDirectory = $ScriptRoot
         if (Test-Path $icon) { $sc.IconLocation = $icon + ',0' }
-        $sc.Description = 'Claude / Codex 桌面端安全启动、环境体检与网络锁'
+        $sc.Description = 'Veee 智能分流、Claude / Codex 安全启动与环境体检'
         $sc.WindowStyle = 1
         $sc.Save()
     }
@@ -1342,9 +1712,9 @@ function Show-Menu {
         Write-Host ("代理 {0}：{1}" -f $script:Config.proxy.url, $proxyState) -ForegroundColor $proxyColor
 
         if ($trusted) {
-            Write-Host ("锁定 IP：{0}（{1}, {2}）" -f $trusted.ip, $trusted.country, $trusted.timezone) -ForegroundColor Gray
+            Write-Host ("可信地区：{0}（最近 IP {1}）" -f $(if ($trusted.region) { "$($trusted.region), $($trusted.country)" } else { $trusted.country }), $trusted.ip) -ForegroundColor Gray
         } else {
-            Write-Host '锁定 IP：尚未记录' -ForegroundColor Yellow
+            Write-Host '可信地区：尚未记录' -ForegroundColor Yellow
         }
 
         Write-Host ("系统时区：{0}    系统区域：{1}" -f (Get-TimeZone).Id, (Get-Culture).Name) -ForegroundColor Gray
@@ -1356,7 +1726,7 @@ function Show-Menu {
         Write-Host '  5. 恢复系统时区/区域' -ForegroundColor DarkGray
         Write-Host '  6. 安装网络锁（严格模式，需管理员）' -ForegroundColor White
         Write-Host '  7. 移除网络锁' -ForegroundColor DarkGray
-        Write-Host '  8. 信任当前出口 IP（换节点后使用）' -ForegroundColor White
+        Write-Host '  8. 记录当前可信地区（跨地区后使用）' -ForegroundColor White
         Write-Host '  9. 查看最近日志' -ForegroundColor DarkGray
         Write-Host '  c. 打开配置文件' -ForegroundColor DarkGray
         Write-Host '  0. 退出' -ForegroundColor DarkGray
@@ -1445,6 +1815,17 @@ try {
             if ($PauseOnExit -and -not $NonInteractive) { Read-Host '按 Enter 关闭' }
             exit $code
         }
+        'trust-region' {
+            $code = Invoke-TrustIp
+            if ($PauseOnExit -and -not $NonInteractive) { Read-Host '按 Enter 关闭' }
+            exit $code
+        }
+        'route-enable' { exit (Invoke-RouteAction 'route-enable') }
+        'route-disable' { exit (Invoke-RouteAction 'route-disable') }
+        'route-add' { exit (Invoke-RouteAction 'route-add') }
+        'route-remove' { exit (Invoke-RouteAction 'route-remove') }
+        'route-test' { exit (Invoke-RouteTest) }
+        'proxy-save' { exit (Invoke-ProxySave) }
         'logs' {
             Invoke-ShowLogs
             if ($PauseOnExit -and -not $NonInteractive) { Read-Host '按 Enter 关闭' }

@@ -38,9 +38,9 @@ open -na "Claude" --args \
 
 `curl` 在 macOS 上自带，这部分逻辑可以原样照搬：ipinfo、ip-api、Scamalytics、Cloudflare 的 `cdn-cgi/trace`。时钟偏差用响应头 `Date` 对比本机 UTC，同样可搬。
 
-### 3. IP 锁定
+### 3. 可信地区
 
-就是本地记录 + 比对，无平台差异。把 `state/state.json` 换成 `~/Library/Application Support/AIGuard/state.json` 即可。
+就是本地记录 + 比对，无平台差异。按“国家 + 州/省”保存，例如 `US|California`；同地区换 IP 自动允许，跨地区才确认。把 `state/state.json` 换成 `~/Library/Application Support/AIGuard/state.json` 即可。
 
 ### 4. 时区对齐
 
@@ -88,13 +88,13 @@ pgrep -f "Claude.app/Contents/MacOS/Claude"
 
 ## 三、推荐路线
 
-1. **先做 CLI**：`bash` + `jq`，把体检、启动、时区对齐、IP 锁定、直连审计做完。无编译依赖，拷过去就能跑，也方便你在 Mac 上直接验证。
+1. **先做 CLI**：`bash` + `jq`，把体检、启动、时区对齐、可信地区、智能分流和直连审计做完。无编译依赖，拷过去就能跑，也方便你在 Mac 上直接验证。macOS 可用 `networksetup -setproxybypassdomains` 管理系统绕过域名，或用 `scutil --proxy` 检查实际结果。
 2. **再包 UI**：SwiftUI（原生，需 Xcode）或 Tauri（保留 Web 技术栈，`ui.xaml` 的布局逻辑可以翻译成 HTML/CSS）。
 3. **网络锁降级为审计**，不要强行用 PF 模拟 Windows 行为。
 
 ## 四、可以复用的部分
 
-- `config.json` 的结构（期望国家、时区、启动参数、IP 策略）
+- `config.json` 的结构（期望国家、时区、启动参数、地区策略、直连域名）
 - 体检项的判定逻辑与阈值（`maxSkewSeconds`、`maxFraudScore`、`blockOnChange`）
 - 日志格式（`guard.jsonl`，一行一条 JSON）
 - UI 的信息架构与配色

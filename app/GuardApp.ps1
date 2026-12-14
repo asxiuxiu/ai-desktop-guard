@@ -7,21 +7,18 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-function Trace([string]$m) {
+function Trace([string]$Message) {
     if (-not $env:AIGUARD_TRACE) { return }
     try {
-        $p = Join-Path $env:TEMP 'aiguard-trace.log'
-        [IO.File]::AppendAllText($p, ("{0}  {1}`r`n" -f (Get-Date).ToString('HH:mm:ss.fff'), $m), (New-Object Text.UTF8Encoding $false))
+        $path = Join-Path $env:TEMP 'aiguard-trace.log'
+        [IO.File]::AppendAllText($path, ("{0}  {1}`r`n" -f (Get-Date).ToString('HH:mm:ss.fff'), $Message), (New-Object Text.UTF8Encoding $false))
     } catch { }
 }
-
-Trace 'boot'
 
 Add-Type -AssemblyName PresentationFramework
 Add-Type -AssemblyName PresentationCore
 Add-Type -AssemblyName WindowsBase
 Add-Type -AssemblyName System.Xaml
-
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
 
 $AppDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -31,1082 +28,563 @@ $ConfigPath = Join-Path $RootDir 'config.json'
 $LogPath = Join-Path $RootDir 'logs\guard.jsonl'
 $IconPath = Join-Path $AppDir 'aiguard.ico'
 $XamlPath = Join-Path $AppDir 'ui.xaml'
-
 $script:Status = $null
 $script:Job = $null
 $script:OverlayOk = $null
 $script:ToastTimer = $null
 $script:PageTransforms = @{}
 $script:Busy = $false
+$script:Booted = $false
 
-# ---------------------------------------------------------------------------
-# 基础工具
-# ---------------------------------------------------------------------------
-
-function Br([string]$hex) {
-    return (New-Object System.Windows.Media.BrushConverter).ConvertFromString($hex)
+function Br([string]$Hex) { return (New-Object System.Windows.Media.BrushConverter).ConvertFromString($Hex) }
+function Set-Text($Element, [string]$Text) {
+    if ($null -eq $Element) { return }
+    if ($Element -is [System.Windows.Controls.TextBlock]) { $Element.Text = $Text }
+    elseif ($Element -is [System.Windows.Controls.TextBox]) { $Element.Text = $Text }
+    elseif ($Element -is [System.Windows.Controls.ContentControl]) { $Element.Content = $Text }
 }
-
-function Set-Text($element, [string]$text) {
-    if ($null -eq $element) { return }
-    if ($element -is [System.Windows.Controls.TextBlock]) {
-        $element.Text = $text
-    } elseif ($element -is [System.Windows.Controls.ContentControl]) {
-        $element.Content = $text
-    } else {
-        try { $element.Text = $text } catch { }
-    }
-}
-
-function Set-Dot($element, [string]$hex) {
-    if ($null -ne $element) { $element.Fill = (Br $hex) }
-}
-
-function Fade-In($element, [int]$ms = 200) {
+function Set-Dot($Element, [string]$Hex) { if ($Element) { $Element.Fill = Br $Hex } }
+function Fade-In($Element, [int]$Ms = 200) {
     $anim = New-Object System.Windows.Media.Animation.DoubleAnimation
-    $anim.From = 0.0
-    $anim.To = 1.0
-    $anim.Duration = [System.Windows.Duration][TimeSpan]::FromMilliseconds($ms)
+    $anim.From = 0.0; $anim.To = 1.0
+    $anim.Duration = [System.Windows.Duration][TimeSpan]::FromMilliseconds($Ms)
     $ease = New-Object System.Windows.Media.Animation.CubicEase
-    $ease.EasingMode = [System.Windows.Media.Animation.EasingMode]::EaseOut
-    $anim.EasingFunction = $ease
-    $element.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $anim)
+    $ease.EasingMode = 'EaseOut'; $anim.EasingFunction = $ease
+    $Element.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $anim)
 }
-
 function Pump([int]$Ms) {
     $deadline = (Get-Date).AddMilliseconds($Ms)
     while ((Get-Date) -lt $deadline) {
-        [System.Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke(
-            [System.Windows.Threading.DispatcherPriority]::Background,
-            [action]{})
+        [System.Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke([System.Windows.Threading.DispatcherPriority]::Background, [action]{})
         Start-Sleep -Milliseconds 30
     }
 }
-
-# ---------------------------------------------------------------------------
-# 图标绘制
-# ---------------------------------------------------------------------------
-
-function New-ClaudeMark([string]$color, [double]$thickness = 4.4) {
+function New-ClaudeMark([string]$Color, [double]$Thickness = 4.4) {
     $canvas = New-Object System.Windows.Controls.Canvas
-    $canvas.Width = 100
-    $canvas.Height = 100
-    $brush = Br $color
-    $lengths = @(34, 27, 34, 27, 34, 27, 34, 27, 34, 27, 34, 27)
+    $canvas.Width = 100; $canvas.Height = 100
     for ($i = 0; $i -lt 12; $i++) {
-        $len = $lengths[$i]
+        $length = if ($i % 2 -eq 0) { 34 } else { 27 }
         $rect = New-Object System.Windows.Shapes.Rectangle
-        $rect.Width = $thickness
-        $rect.Height = $len
-        $rect.RadiusX = $thickness / 2
-        $rect.RadiusY = $thickness / 2
-        $rect.Fill = $brush
-        [System.Windows.Controls.Canvas]::SetLeft($rect, 50 - ($thickness / 2))
-        [System.Windows.Controls.Canvas]::SetTop($rect, 50 - $len)
+        $rect.Width = $Thickness; $rect.Height = $length; $rect.RadiusX = $Thickness / 2; $rect.RadiusY = $Thickness / 2
+        $rect.Fill = Br $Color
+        [System.Windows.Controls.Canvas]::SetLeft($rect, 50 - ($Thickness / 2))
+        [System.Windows.Controls.Canvas]::SetTop($rect, 50 - $length)
         $rotate = New-Object System.Windows.Media.RotateTransform
-        $rotate.Angle = $i * 30
-        $rotate.CenterX = $thickness / 2
-        $rotate.CenterY = $len
+        $rotate.Angle = $i * 30; $rotate.CenterX = $Thickness / 2; $rotate.CenterY = $length
         $rect.RenderTransform = $rotate
         [void]$canvas.Children.Add($rect)
     }
     return $canvas
 }
-
-function New-CodexMark([string]$color, [double]$thickness = 5.5, [switch]$NoBox) {
+function New-CodexMark([string]$Color, [double]$Thickness = 5.5, [switch]$NoBox) {
     $canvas = New-Object System.Windows.Controls.Canvas
-    $canvas.Width = 100
-    $canvas.Height = 100
-    $brush = Br $color
-
+    $canvas.Width = 100; $canvas.Height = 100
     if (-not $NoBox) {
         $box = New-Object System.Windows.Shapes.Rectangle
-        $box.Width = 78
-        $box.Height = 78
-        $box.RadiusX = 24
-        $box.RadiusY = 24
-        $box.Stroke = $brush
-        $box.StrokeThickness = $thickness
-        [System.Windows.Controls.Canvas]::SetLeft($box, 11)
-        [System.Windows.Controls.Canvas]::SetTop($box, 11)
+        $box.Width = 78; $box.Height = 78; $box.RadiusX = 24; $box.RadiusY = 24
+        $box.Stroke = Br $Color; $box.StrokeThickness = $Thickness
+        [System.Windows.Controls.Canvas]::SetLeft($box, 11); [System.Windows.Controls.Canvas]::SetTop($box, 11)
         [void]$canvas.Children.Add($box)
     }
-
     $chevron = New-Object System.Windows.Shapes.Path
     $figure = New-Object System.Windows.Media.PathFigure
     $figure.StartPoint = New-Object System.Windows.Point(22, 28)
-    $s1 = New-Object System.Windows.Media.LineSegment
-    $s1.Point = New-Object System.Windows.Point(44, 50)
-    $s2 = New-Object System.Windows.Media.LineSegment
-    $s2.Point = New-Object System.Windows.Point(22, 72)
-    [void]$figure.Segments.Add($s1)
-    [void]$figure.Segments.Add($s2)
-    $geo = New-Object System.Windows.Media.PathGeometry
-    [void]$geo.Figures.Add($figure)
-    $chevron.Data = $geo
-    $chevron.Stroke = $brush
-    $chevron.StrokeThickness = $thickness
-    $chevron.StrokeStartLineCap = [System.Windows.Media.PenLineCap]::Round
-    $chevron.StrokeEndLineCap = [System.Windows.Media.PenLineCap]::Round
-    $chevron.StrokeLineJoin = [System.Windows.Media.PenLineJoin]::Round
+    foreach ($point in @((New-Object System.Windows.Point(44, 50)), (New-Object System.Windows.Point(22, 72)))) {
+        $segment = New-Object System.Windows.Media.LineSegment; $segment.Point = $point; [void]$figure.Segments.Add($segment)
+    }
+    $geometry = New-Object System.Windows.Media.PathGeometry; [void]$geometry.Figures.Add($figure)
+    $chevron.Data = $geometry; $chevron.Stroke = Br $Color; $chevron.StrokeThickness = $Thickness
+    $chevron.StrokeStartLineCap = 'Round'; $chevron.StrokeEndLineCap = 'Round'; $chevron.StrokeLineJoin = 'Round'
     [void]$canvas.Children.Add($chevron)
-
-    $line = New-Object System.Windows.Shapes.Path
-    $lf = New-Object System.Windows.Media.PathFigure
-    $lf.StartPoint = New-Object System.Windows.Point(56, 72)
-    $ls = New-Object System.Windows.Media.LineSegment
-    $ls.Point = New-Object System.Windows.Point(78, 72)
-    [void]$lf.Segments.Add($ls)
-    $lgeo = New-Object System.Windows.Media.PathGeometry
-    [void]$lgeo.Figures.Add($lf)
-    $line.Data = $lgeo
-    $line.Stroke = $brush
-    $line.StrokeThickness = $thickness
-    $line.StrokeStartLineCap = [System.Windows.Media.PenLineCap]::Round
-    $line.StrokeEndLineCap = [System.Windows.Media.PenLineCap]::Round
-    [void]$canvas.Children.Add($line)
-
+    if (-not $NoBox) {
+        $line = New-Object System.Windows.Shapes.Path
+        $lf = New-Object System.Windows.Media.PathFigure; $lf.StartPoint = New-Object System.Windows.Point(56, 72)
+        $ls = New-Object System.Windows.Media.LineSegment; $ls.Point = New-Object System.Windows.Point(78, 72); [void]$lf.Segments.Add($ls)
+        $lg = New-Object System.Windows.Media.PathGeometry; [void]$lg.Figures.Add($lf)
+        $line.Data = $lg; $line.Stroke = Br $Color; $line.StrokeThickness = $Thickness; $line.StrokeStartLineCap = 'Round'; $line.StrokeEndLineCap = 'Round'
+        [void]$canvas.Children.Add($line)
+    }
     return $canvas
 }
 
-# ---------------------------------------------------------------------------
-# 载入界面
-# ---------------------------------------------------------------------------
-
+Trace 'boot'
 $reader = New-Object System.IO.StreamReader($XamlPath, [Text.Encoding]::UTF8)
-$xamlText = $reader.ReadToEnd()
-$reader.Close()
+$xamlText = $reader.ReadToEnd(); $reader.Close()
 $xmlReader = [System.Xml.XmlReader]::Create((New-Object System.IO.StringReader($xamlText)))
 $win = [System.Windows.Markup.XamlReader]::Load($xmlReader)
 Trace 'xaml loaded'
-
-[AppDomain]::CurrentDomain.add_UnhandledException({
-    param($s, $e)
-    Trace ('FATAL: ' + $e.ExceptionObject.ToString())
-})
-$win.Dispatcher.add_UnhandledException({
-    param($s, $e)
-    Trace ('DISPATCHER: ' + $e.Exception.ToString())
-    $e.Handled = $true
-})
+[AppDomain]::CurrentDomain.add_UnhandledException({ param($s, $e) Trace ('FATAL: ' + $e.ExceptionObject.ToString()) })
+$win.Dispatcher.add_UnhandledException({ param($s, $e) Trace ('DISPATCHER: ' + $e.Exception.ToString()); $e.Handled = $true })
 
 $names = @(
     'WindowRoot', 'Shell', 'TitleBar', 'BtnMin', 'BtnClose', 'StatusPill', 'StatusDot', 'StatusPulse', 'StatusText',
-    'NavHome', 'NavDoctor', 'NavShield', 'NavLog',
-    'PageHome', 'PageDoctor', 'PageShield', 'PageLog',
-    'Greeting', 'GreetingSub', 'BtnRefreshHome', 'LastScanText',
-    'CardClaude', 'ShiftClaude', 'ClaudeMarkBig', 'ClaudeMarkChip', 'ClaudeVersion', 'ClaudeDot', 'ClaudeStatus', 'ClaudeHint', 'BtnClaude', 'ClaudeBadge',
-    'CardCodex', 'ShiftCodex', 'CodexMarkBig', 'CodexMarkChip', 'CodexVersion', 'CodexDot', 'CodexStatus', 'CodexHint', 'BtnCodex', 'CodexBadge',
-    'EnvMeta', 'EnvTiles',
-    'BtnDoctor', 'BtnAlign', 'BtnLock', 'BtnTrust', 'BtnRestore', 'BtnLogs',
+    'NavHome', 'NavNetwork', 'NavDoctor', 'NavShield', 'NavLog', 'PageHome', 'PageNetwork', 'PageDoctor', 'PageShield', 'PageLog',
+    'Greeting', 'GreetingSub', 'BtnRefreshHome', 'LastScanText', 'HeroDot', 'HeroTitle', 'HeroSub', 'HeroRegion', 'HeroRoute',
+    'CardClaude', 'ShiftClaude', 'ClaudeMarkBig', 'ClaudeMarkChip', 'ClaudeVersion', 'ClaudeDot', 'ClaudeStatus', 'ClaudeHint', 'BtnClaude', 'ClaudeBadge', 'BtnClaudeDoctor',
+    'CardCodex', 'ShiftCodex', 'CodexMarkBig', 'CodexMarkChip', 'CodexVersion', 'CodexDot', 'CodexStatus', 'CodexHint', 'BtnCodex', 'CodexBadge', 'BtnCodexDoctor',
+    'EnvMeta', 'EnvTiles', 'BtnDoctor', 'BtnNetwork', 'BtnLogs',
+    'NetworkHeroDot', 'NetworkHeroTitle', 'NetworkHeroSub', 'RouteBadge', 'RouteBadgeText', 'NetworkRouteHint', 'BtnRouteTest', 'BtnRouteToggle', 'BtnOpenVeee', 'BtnNetworkRefresh',
+    'NetworkStats', 'DomainCount', 'DomainInput', 'BtnDomainAdd', 'RouteList', 'BtnDomainRemove', 'ProxyPortInput', 'BtnProxySave', 'SystemProxyText', 'RouteTestMeta', 'RouteTestResult',
     'DoctorSub', 'DoctorUpdated', 'BtnDoctorPage', 'DoctorClaudeMeta', 'DoctorCodexMeta', 'DoctorClaudeList', 'DoctorCodexList',
-    'LockBadge', 'LockBadgeText', 'LockDesc', 'BtnLockInstall', 'BtnLockRemove',
-    'SysTz', 'SysCulture', 'SysGeo', 'BtnAlign2', 'BtnRestore2',
-    'TrustedClaude', 'TrustedCodex', 'BtnTrust2',
-    'ProxyUrl', 'BtnOpenConfig', 'BtnOpenFolder',
-    'BtnRefreshLogs', 'BtnOpenLogDir', 'LogList',
-    'Overlay', 'OverlayIcon', 'OverlayTitle', 'OverlayMessage', 'BtnOverlayCancel', 'BtnOverlayOk',
-    'Toast', 'ToastDot', 'ToastText'
+    'LockBadge', 'LockBadgeText', 'LockDesc', 'BtnLockInstall', 'BtnLockRemove', 'SysTz', 'SysCulture', 'SysGeo', 'BtnAlign2', 'BtnRestore2', 'TrustedClaude', 'TrustedCodex', 'BtnTrust2', 'ProxyUrl', 'BtnOpenConfig', 'BtnOpenFolder',
+    'BtnRefreshLogs', 'BtnOpenLogDir', 'LogList', 'Overlay', 'OverlayIcon', 'OverlayTitle', 'OverlayMessage', 'BtnOverlayCancel', 'BtnOverlayOk', 'Toast', 'ToastDot', 'ToastText'
 )
-
 $ui = @{}
-foreach ($n in $names) {
-    $el = $win.FindName($n)
-    if ($null -eq $el) { throw "界面元素缺失：$n" }
-    $ui[$n] = $el
+foreach ($name in $names) {
+    $element = $win.FindName($name)
+    if ($null -eq $element) { throw "界面元素缺失：$name" }
+    $ui[$name] = $element
 }
-
-if (Test-Path $IconPath) {
-    try { $win.Icon = [System.Windows.Media.Imaging.BitmapFrame]::Create([Uri]$IconPath) } catch { }
-}
-Trace 'names resolved'
-
-[void]$ui.ClaudeMarkBig.Children.Add((New-ClaudeMark '#FFFFFF' 3.4))
-[void]$ui.ClaudeMarkChip.Children.Add((New-ClaudeMark '#FFD9C9' 4.2))
-[void]$ui.CodexMarkBig.Children.Add((New-CodexMark '#FFFFFF' 5.0))
-[void]$ui.CodexMarkChip.Children.Add((New-CodexMark '#B7F5E2' 7.0 -NoBox))
-
-# ---------------------------------------------------------------------------
-# 窗口尺寸与拖动
-# ---------------------------------------------------------------------------
+if (Test-Path $IconPath) { try { $win.Icon = [System.Windows.Media.Imaging.BitmapFrame]::Create([Uri]$IconPath) } catch { } }
+[void]$ui.ClaudeMarkBig.Children.Add((New-ClaudeMark '#C97B5C' 3.4))
+[void]$ui.ClaudeMarkChip.Children.Add((New-ClaudeMark '#C97B5C' 4.2))
+[void]$ui.CodexMarkBig.Children.Add((New-CodexMark '#369C7E' 5.0))
+[void]$ui.CodexMarkChip.Children.Add((New-CodexMark '#369C7E' 6.0 -NoBox))
 
 try {
     $area = [System.Windows.SystemParameters]::WorkArea
-    $maxW = $area.Width * 0.94
-    $maxH = $area.Height * 0.94
-    if ($win.Width -gt $maxW) { $win.Width = [math]::Round($maxW) }
-    if ($win.Height -gt $maxH) { $win.Height = [math]::Round($maxH) }
+    if ($win.Width -gt $area.Width * 0.96) { $win.Width = [math]::Round($area.Width * 0.96) }
+    if ($win.Height -gt $area.Height * 0.94) { $win.Height = [math]::Round($area.Height * 0.94) }
 } catch { }
-
-$ui.TitleBar.Add_MouseLeftButtonDown({
-    try { $win.DragMove() } catch { }
-})
+$ui.TitleBar.Add_MouseLeftButtonDown({ try { $win.DragMove() } catch { } })
 $ui.BtnMin.Add_Click({ $win.WindowState = 'Minimized' })
 $ui.BtnClose.Add_Click({
     $fade = New-Object System.Windows.Media.Animation.DoubleAnimation
-    $fade.To = 0
-    $fade.Duration = [System.Windows.Duration][TimeSpan]::FromMilliseconds(120)
+    $fade.To = 0; $fade.Duration = [System.Windows.Duration][TimeSpan]::FromMilliseconds(120)
     $win.BeginAnimation([System.Windows.Window]::OpacityProperty, $fade)
-    $timer = New-Object System.Windows.Threading.DispatcherTimer
-    $timer.Interval = [TimeSpan]::FromMilliseconds(140)
-    $timer.Add_Tick({
-        $timer.Stop()
-        $win.Close()
-    })
-    $timer.Start()
+    $timer = New-Object System.Windows.Threading.DispatcherTimer; $timer.Interval = [TimeSpan]::FromMilliseconds(130)
+    $timer.Add_Tick({ $timer.Stop(); $win.Close() }); $timer.Start()
 })
-
-# ---------------------------------------------------------------------------
-# 卡片悬停
-# ---------------------------------------------------------------------------
-
-function Add-CardHover($card, $shift, [string]$accent) {
-    $card.Add_MouseEnter({
+function Add-CardHover($Card, $Shift, [string]$Border) {
+    $Card.Add_MouseEnter({
         $anim = New-Object System.Windows.Media.Animation.DoubleAnimation
-        $anim.To = -5
-        $anim.Duration = [System.Windows.Duration][TimeSpan]::FromMilliseconds(170)
-        $ease = New-Object System.Windows.Media.Animation.CubicEase
-        $ease.EasingMode = [System.Windows.Media.Animation.EasingMode]::EaseOut
-        $anim.EasingFunction = $ease
-        $shift.BeginAnimation([System.Windows.Media.TranslateTransform]::YProperty, $anim)
-        $card.BorderBrush = Br $accent
+        $anim.To = -3; $anim.Duration = [System.Windows.Duration][TimeSpan]::FromMilliseconds(150)
+        $Shift.BeginAnimation([System.Windows.Media.TranslateTransform]::YProperty, $anim)
+        $Card.BorderBrush = Br $Border
     })
-    $card.Add_MouseLeave({
+    $Card.Add_MouseLeave({
         $anim = New-Object System.Windows.Media.Animation.DoubleAnimation
-        $anim.To = 0
-        $anim.Duration = [System.Windows.Duration][TimeSpan]::FromMilliseconds(210)
-        $ease = New-Object System.Windows.Media.Animation.CubicEase
-        $ease.EasingMode = [System.Windows.Media.Animation.EasingMode]::EaseOut
-        $anim.EasingFunction = $ease
-        $shift.BeginAnimation([System.Windows.Media.TranslateTransform]::YProperty, $anim)
-        $card.BorderBrush = Br '#22FFFFFF'
+        $anim.To = 0; $anim.Duration = [System.Windows.Duration][TimeSpan]::FromMilliseconds(180)
+        $Shift.BeginAnimation([System.Windows.Media.TranslateTransform]::YProperty, $anim)
+        $Card.BorderBrush = Br $Border
     })
 }
-
-Add-CardHover $ui.CardClaude $ui.ShiftClaude '#55E8896A'
-Add-CardHover $ui.CardCodex $ui.ShiftCodex '#556EE7C0'
-
-# ---------------------------------------------------------------------------
-# 提示与遮罩
-# ---------------------------------------------------------------------------
+Add-CardHover $ui.CardClaude $ui.ShiftClaude '#E8C8BA'
+Add-CardHover $ui.CardCodex $ui.ShiftCodex '#B9DCD0'
 
 function Hide-Toast {
     if ($script:ToastTimer) { $script:ToastTimer.Stop() }
-    $fade = New-Object System.Windows.Media.Animation.DoubleAnimation
-    $fade.To = 0
-    $fade.Duration = [System.Windows.Duration][TimeSpan]::FromMilliseconds(160)
-    $ui.Toast.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $fade)
-    $script:ToastTimer = New-Object System.Windows.Threading.DispatcherTimer
-    $script:ToastTimer.Interval = [TimeSpan]::FromMilliseconds(170)
-    $script:ToastTimer.Add_Tick({
-        $script:ToastTimer.Stop()
-        $ui.Toast.Visibility = 'Collapsed'
-    })
-    $script:ToastTimer.Start()
+    $ui.Toast.Visibility = 'Collapsed'
 }
-
-function Show-Toast([string]$text, [string]$kind = 'ok') {
-    $color = switch ($kind) {
-        'ok' { '#5EEAD4' }
-        'warn' { '#FBBF24' }
-        'fail' { '#FB7185' }
-        default { '#93A5FF' }
-    }
+function Show-Toast([string]$Text, [string]$Kind = 'ok') {
+    $color = switch ($Kind) { 'ok' { '#69D2B0' } 'warn' { '#F3C86B' } 'fail' { '#FB8D9F' } default { '#B8A9FF' } }
     if ($script:ToastTimer) { $script:ToastTimer.Stop() }
-    Set-Dot $ui.ToastDot $color
-    Set-Text $ui.ToastText $text
-    $ui.Toast.Visibility = 'Visible'
-    $ui.Toast.Opacity = 1
-    Fade-In $ui.Toast 180
+    Set-Dot $ui.ToastDot $color; Set-Text $ui.ToastText $Text
+    $ui.Toast.Visibility = 'Visible'; Fade-In $ui.Toast 170
     $script:ToastTimer = New-Object System.Windows.Threading.DispatcherTimer
     $script:ToastTimer.Interval = [TimeSpan]::FromSeconds(3.2)
-    $script:ToastTimer.Add_Tick({
-        $script:ToastTimer.Stop()
-        Hide-Toast
-    })
-    $script:ToastTimer.Start()
+    $script:ToastTimer.Add_Tick({ Hide-Toast }); $script:ToastTimer.Start()
 }
-
-function Hide-Overlay {
-    $ui.Overlay.Visibility = 'Collapsed'
-    $script:OverlayOk = $null
-}
-
-function Show-Message {
-    param([string]$Title, [string]$Message, [string]$OkText = '知道了')
+function Hide-Overlay { $ui.Overlay.Visibility = 'Collapsed'; $script:OverlayOk = $null }
+function Show-Message([string]$Title, [string]$Message, [string]$OkText = '知道了') {
     $ui.OverlayIcon.Text = [char]0xE946
-    Set-Text $ui.OverlayTitle $Title
-    Set-Text $ui.OverlayMessage $Message
-    $ui.BtnOverlayOk.Content = $OkText
-    $ui.BtnOverlayCancel.Visibility = 'Collapsed'
-    $script:OverlayOk = $null
-    $ui.Overlay.Visibility = 'Visible'
+    Set-Text $ui.OverlayTitle $Title; Set-Text $ui.OverlayMessage $Message; Set-Text $ui.BtnOverlayOk $OkText
+    $ui.BtnOverlayCancel.Visibility = 'Collapsed'; $script:OverlayOk = $null; $ui.Overlay.Visibility = 'Visible'; Fade-In $ui.Overlay 130
 }
-
 function Show-Confirm {
-    param([string]$Title, [string]$Message, [string]$OkText = '确定', [string]$CancelText = '取消', [scriptblock]$OnOk)
+    param([string]$Title, [string]$Message, [string]$OkText = '确定', [scriptblock]$OnOk)
     $ui.OverlayIcon.Text = [char]0xE7BA
-    Set-Text $ui.OverlayTitle $Title
-    Set-Text $ui.OverlayMessage $Message
-    $ui.BtnOverlayOk.Content = $OkText
-    $ui.BtnOverlayCancel.Content = $CancelText
-    $ui.BtnOverlayCancel.Visibility = 'Visible'
-    $script:OverlayOk = $OnOk
-    $ui.Overlay.Visibility = 'Visible'
-    Fade-In $ui.Overlay 140
+    Set-Text $ui.OverlayTitle $Title; Set-Text $ui.OverlayMessage $Message; Set-Text $ui.BtnOverlayOk $OkText
+    $ui.BtnOverlayCancel.Visibility = 'Visible'; $script:OverlayOk = $OnOk; $ui.Overlay.Visibility = 'Visible'; Fade-In $ui.Overlay 130
 }
+$ui.BtnOverlayCancel.Add_Click({ Hide-Overlay })
+$ui.BtnOverlayOk.Add_Click({ $callback = $script:OverlayOk; Hide-Overlay; if ($callback) { & $callback } })
 
-$ui.BtnOverlayCancel.Add_Click({
-    $script:OverlayOk = $null
-    Hide-Overlay
-})
-
-# ---------------------------------------------------------------------------
-# 页面切换
-# ---------------------------------------------------------------------------
-
-$pages = @{
-    'home'   = $ui.PageHome
-    'doctor' = $ui.PageDoctor
-    'shield' = $ui.PageShield
-    'log'    = $ui.PageLog
-}
-$navs = @{
-    'home'   = $ui.NavHome
-    'doctor' = $ui.NavDoctor
-    'shield' = $ui.NavShield
-    'log'    = $ui.NavLog
-}
-
-function Show-Page([string]$name) {
-    Trace ("show-page {0}" -f $name)
-    foreach ($key in $pages.Keys) {
-        Trace ('  vis ' + $key)
-        if ($key -eq $name) {
-            $pages[$key].Visibility = 'Visible'
-        } else {
-            $pages[$key].Visibility = 'Collapsed'
-        }
+$pages = @{ home = $ui.PageHome; network = $ui.PageNetwork; doctor = $ui.PageDoctor; shield = $ui.PageShield; log = $ui.PageLog }
+$navs = @{ home = $ui.NavHome; network = $ui.NavNetwork; doctor = $ui.NavDoctor; shield = $ui.NavShield; log = $ui.NavLog }
+function Show-Page([string]$Name) {
+    if (-not $pages.ContainsKey($Name)) { $Name = 'home' }
+    foreach ($key in $pages.Keys) { $pages[$key].Visibility = if ($key -eq $Name) { 'Visible' } else { 'Collapsed' } }
+    $navs[$Name].IsChecked = $true
+    $page = $pages[$Name]
+    if (-not $script:PageTransforms.ContainsKey($Name)) {
+        $transform = New-Object System.Windows.Media.TranslateTransform
+        $page.RenderTransform = $transform; $script:PageTransforms[$Name] = $transform
     }
-    Trace '  vis done'
-    $navs[$name].IsChecked = $true
-    Trace '  nav done'
-    $page = $pages[$name]
-    if (-not $script:PageTransforms.ContainsKey($name)) {
-        $tt = New-Object System.Windows.Media.TranslateTransform
-        $page.RenderTransform = $tt
-        $script:PageTransforms[$name] = $tt
-    }
-    $tt = $script:PageTransforms[$name]
     $slide = New-Object System.Windows.Media.Animation.DoubleAnimation
-    $slide.From = 10
-    $slide.To = 0
-    $slide.Duration = [System.Windows.Duration][TimeSpan]::FromMilliseconds(220)
-    $ease = New-Object System.Windows.Media.Animation.CubicEase
-    $ease.EasingMode = [System.Windows.Media.Animation.EasingMode]::EaseOut
-    $slide.EasingFunction = $ease
-    $tt.BeginAnimation([System.Windows.Media.TranslateTransform]::XProperty, $slide)
-    Fade-In $page 220
-
-    if ($name -eq 'log') { Refresh-Logs }
-    if ($name -eq 'doctor' -and $script:Status) { Apply-Doctor $script:Status }
-    if ($name -eq 'shield' -and $script:Status) { Apply-Shield $script:Status }
+    $slide.From = 8; $slide.To = 0; $slide.Duration = [System.Windows.Duration][TimeSpan]::FromMilliseconds(190)
+    $script:PageTransforms[$Name].BeginAnimation([System.Windows.Media.TranslateTransform]::XProperty, $slide)
+    Fade-In $page 190
+    if ($Name -eq 'log') { Refresh-Logs }
 }
-
 $ui.NavHome.Add_Checked({ Show-Page 'home' })
+$ui.NavNetwork.Add_Checked({ Show-Page 'network' })
 $ui.NavDoctor.Add_Checked({ Show-Page 'doctor' })
 $ui.NavShield.Add_Checked({ Show-Page 'shield' })
 $ui.NavLog.Add_Checked({ Show-Page 'log' })
 
-# ---------------------------------------------------------------------------
-# 状态渲染
-# ---------------------------------------------------------------------------
-
-$statusColor = @{
-    'PASS' = '#5EEAD4'
-    'WARN' = '#FBBF24'
-    'FAIL' = '#FB7185'
-    'INFO' = '#93A5FF'
-}
-
-function Check-Of($app, [string]$name) {
-    if ($null -eq $app -or $null -eq $app.checks) { return $null }
-    foreach ($c in $app.checks) { if ($c.name -eq $name) { return $c } }
+$statusColor = @{ PASS = '#48B995'; WARN = '#E5AA45'; FAIL = '#E9778B'; INFO = '#8D7FE1' }
+function Check-Of($App, [string]$Name) {
+    if ($null -eq $App -or $null -eq $App.checks) { return $null }
+    foreach ($check in $App.checks) { if ($check.name -eq $Name) { return $check } }
     return $null
 }
-
-function Apply-Header($s) {
-    $fail = [int]$s.health.fail
-    $warn = [int]$s.health.warn
-    $proxyOk = [bool]$s.proxy.ok
-
+function Apply-Header($Status) {
+    $fail = [int]$Status.health.fail; $warn = [int]$Status.health.warn; $proxyOk = [bool]$Status.proxy.ok
     if (-not $proxyOk) {
-        Set-Dot $ui.StatusDot '#FB7185'
-        Set-Text $ui.StatusText '代理未连接'
+        Set-Dot $ui.StatusDot '#E9778B'; Set-Dot $ui.HeroDot '#E9778B'; Set-Text $ui.StatusText 'Veee 未连接'
+        Set-Text $ui.HeroTitle 'Veee 好像睡着了'; Set-Text $ui.GreetingSub '先启动 Veee，再回来刷新状态'
     } elseif ($fail -gt 0) {
-        Set-Dot $ui.StatusDot '#FB7185'
-        Set-Text $ui.StatusText ("环境异常 · {0} 项" -f $fail)
+        Set-Dot $ui.StatusDot '#E9778B'; Set-Dot $ui.HeroDot '#E5AA45'; Set-Text $ui.StatusText ("{0} 项需要处理" -f $fail)
+        Set-Text $ui.HeroTitle '还有一点点小状况'; Set-Text $ui.GreetingSub ("有 {0} 项阻断，查看体检就能定位原因" -f $fail)
     } elseif ($warn -gt 0) {
-        Set-Dot $ui.StatusDot '#FBBF24'
-        Set-Text $ui.StatusText ("基本稳定 · {0} 项提醒" -f $warn)
+        Set-Dot $ui.StatusDot '#E5AA45'; Set-Dot $ui.HeroDot '#48B995'; Set-Text $ui.StatusText ("基本稳定 · {0} 项提醒" -f $warn)
+        Set-Text $ui.HeroTitle '今天也稳稳在线'; Set-Text $ui.GreetingSub '环境可以启动，提醒项可在体检报告中查看'
     } else {
-        Set-Dot $ui.StatusDot '#5EEAD4'
-        Set-Text $ui.StatusText '环境稳定'
+        Set-Dot $ui.StatusDot '#48B995'; Set-Dot $ui.HeroDot '#48B995'; Set-Text $ui.StatusText '环境稳定'
+        Set-Text $ui.HeroTitle '今天也稳稳在线'; Set-Text $ui.GreetingSub '环境已就绪，可以安心启动 Claude 或 Codex'
     }
     Set-Dot $ui.StatusPulse $ui.StatusDot.Fill.ToString()
-
-    $ip = $s.ip
     $hour = (Get-Date).Hour
     $hello = if ($hour -lt 5) { '夜深了' } elseif ($hour -lt 11) { '早上好' } elseif ($hour -lt 18) { '下午好' } else { '晚上好' }
-    $user = $env:USERNAME
-    Set-Text $ui.Greeting ("{0}，{1}" -f $hello, $user)
-
-    if (-not $proxyOk) {
-        Set-Text $ui.GreetingSub '代理没有响应，先启动代理客户端，再点「重新检测」'
-    } elseif ($fail -gt 0) {
-        Set-Text $ui.GreetingSub ("有 {0} 项阻断，建议先看体检报告再启动" -f $fail)
-    } elseif ($ip) {
-        Set-Text $ui.GreetingSub ("环境已就绪 · 出口位于 {0}, {1} · 时区与系统一致" -f $ip.city, $ip.country)
-    } else {
-        Set-Text $ui.GreetingSub '环境已就绪'
-    }
-
-    try {
-        $t = [datetime]::Parse($s.generatedAt)
-        Set-Text $ui.LastScanText ("上次检测 {0}" -f $t.ToString('HH:mm:ss'))
-    } catch { }
+    Set-Text $ui.Greeting ("{0}，{1}" -f $hello, $env:USERNAME)
+    if ($Status.ip) {
+        Set-Text $ui.HeroSub ("{0}, {1} · {2} · 海外走 Veee，国内走直连" -f $Status.ip.region, $Status.ip.country, $Status.ip.ip)
+        Set-Text $ui.HeroRegion ("{0}, {1}" -f $Status.ip.region, $Status.ip.country)
+    } else { Set-Text $ui.HeroRegion '地区未知' }
+    if ($Status.routing.Enabled) {
+        Set-Text $ui.HeroRoute $(if ($Status.routing.Effective) { "智能分流 · $($Status.routing.Domains.Count) 个域名" } else { '分流规则待修复' })
+    } else { Set-Text $ui.HeroRoute '智能分流未启用' }
+    try { Set-Text $ui.LastScanText ([datetime]::Parse($Status.generatedAt).ToString('HH:mm:ss')) } catch { }
 }
-
-function Apply-Card([string]$key, $app) {
-    $isClaude = $key -eq 'claude'
-    $verEl = if ($isClaude) { $ui.ClaudeVersion } else { $ui.CodexVersion }
-    $dotEl = if ($isClaude) { $ui.ClaudeDot } else { $ui.CodexDot }
-    $statusEl = if ($isClaude) { $ui.ClaudeStatus } else { $ui.CodexStatus }
-    $hintEl = if ($isClaude) { $ui.ClaudeHint } else { $ui.CodexHint }
-    $badgeEl = if ($isClaude) { $ui.ClaudeBadge } else { $ui.CodexBadge }
-    $btnEl = if ($isClaude) { $ui.BtnClaude } else { $ui.BtnCodex }
-
-    if (-not $app.installed) {
-        Set-Text $verEl '未安装'
-        Set-Dot $dotEl '#FB7185'
-        Set-Text $statusEl '找不到应用'
-        Set-Text $hintEl ($app.error)
-        $badgeEl.Visibility = 'Collapsed'
-        $btnEl.IsEnabled = $false
-        return
+function Apply-Card([string]$Key, $App) {
+    $isClaude = $Key -eq 'claude'
+    $version = if ($isClaude) { $ui.ClaudeVersion } else { $ui.CodexVersion }
+    $dot = if ($isClaude) { $ui.ClaudeDot } else { $ui.CodexDot }
+    $status = if ($isClaude) { $ui.ClaudeStatus } else { $ui.CodexStatus }
+    $hint = if ($isClaude) { $ui.ClaudeHint } else { $ui.CodexHint }
+    $badge = if ($isClaude) { $ui.ClaudeBadge } else { $ui.CodexBadge }
+    $button = if ($isClaude) { $ui.BtnClaude } else { $ui.BtnCodex }
+    if (-not $App.installed) {
+        Set-Text $version '未安装'; Set-Dot $dot '#E9778B'; Set-Text $status '找不到应用'; Set-Text $hint $App.error
+        $badge.Visibility = 'Collapsed'; $button.IsEnabled = $false; return
     }
-
-    Set-Text $verEl ("v{0}" -f $app.version)
-    $btnEl.IsEnabled = $true
-
-    if ([int]$app.running -gt 0) {
-        Set-Dot $dotEl '#5EEAD4'
-        Set-Text $statusEl '正在运行'
-        Set-Text $hintEl ("{0} 个进程 · 启动会先关闭旧实例" -f $app.running)
-        $badgeEl.Visibility = 'Visible'
-        $btnEl.Content = '重新启动'
-    } elseif ([int]$app.failures -gt 0) {
-        Set-Dot $dotEl '#FB7185'
-        Set-Text $statusEl ("有 {0} 项阻断" -f $app.failures)
-        Set-Text $hintEl '点击启动会显示具体原因'
-        $badgeEl.Visibility = 'Collapsed'
-        $btnEl.Content = '启 动'
+    Set-Text $version ("v{0}" -f $App.version); if (-not $script:Busy) { $button.IsEnabled = $true }
+    if ([int]$App.running -gt 0) {
+        Set-Dot $dot '#48B995'; Set-Text $status '正在运行'; Set-Text $hint ("{0} 个进程 · 重启后参数才会更新" -f $App.running)
+        $badge.Visibility = 'Visible'; Set-Text $button $(if ($isClaude) { '重启 Claude' } else { '重启 Codex' })
+    } elseif ($App.regionChanged) {
+        Set-Dot $dot '#E5AA45'; Set-Text $status '地区已变化'; Set-Text $hint '点击启动确认新地区'; $badge.Visibility = 'Collapsed'
+    } elseif ([int]$App.failures -gt 0) {
+        Set-Dot $dot '#E9778B'; Set-Text $status ("{0} 项阻断" -f $App.failures); Set-Text $hint '点启动或查看检查定位原因'; $badge.Visibility = 'Collapsed'
     } else {
-        Set-Dot $dotEl '#5EEAD4'
-        Set-Text $statusEl '就绪'
-        if ($app.warnings -gt 0) {
-            Set-Text $hintEl ("{0} 项提醒 · 代理与隐私参数已注入" -f $app.warnings)
-        } else {
-            Set-Text $hintEl '代理与隐私参数已注入'
-        }
-        $badgeEl.Visibility = 'Collapsed'
-        $btnEl.Content = '启 动'
+        Set-Dot $dot '#48B995'; Set-Text $status '就绪'; Set-Text $hint '同地区 IP 可变 · 代理与隐私参数已就绪'; $badge.Visibility = 'Collapsed'
     }
 }
-
-function Apply-Tiles($s) {
-    $claude = $s.apps.claude
+function Apply-Tiles($Status) {
     $items = New-Object System.Collections.ArrayList
-
-    $ipCheck = Check-Of $claude '出口 IP'
-    $ipValue = if ($s.ip) { $s.ip.ip } else { '—' }
-    $ipHint = if ($s.ip) { ("{0}, {1}" -f $s.ip.city, $s.ip.country) } else { '无法读取' }
-    [void]$items.Add([pscustomobject]@{ Label = '出口 IP'; Value = $ipValue; Hint = $ipHint; Dot = $statusColor[$ipCheck.status] })
-
-    $tzCheck = Check-Of $claude '系统时区'
-    [void]$items.Add([pscustomobject]@{
-            Label = '时区'
-            Value = if ($s.system.timezone -eq $s.system.expectedTimezone) { 'US Pacific' } else { '不一致' }
-            Hint  = $s.system.timezone
-            Dot   = $statusColor[$tzCheck.status]
-        })
-
-    $culCheck = Check-Of $claude '系统区域'
-    [void]$items.Add([pscustomobject]@{
-            Label = '区域'
-            Value = $s.system.culture
-            Hint  = ("GeoId {0}" -f $s.system.geoId)
-            Dot   = $statusColor[$culCheck.status]
-        })
-
-    $dnsCheck = Check-Of $claude 'DNS 出口'
-    $dnsOrg = ''
-    if ($s.dns -and $s.dns.geo -match ' - (.+)$') { $dnsOrg = $matches[1] }
-    $dnsValue = if ($dnsOrg) { ($dnsOrg -replace ', Inc\.$', '') } elseif ($s.dns) { 'United States' } else { '—' }
-    $dnsHint = if ($s.dns) { $s.dns.ip } else { '未返回结果' }
-    [void]$items.Add([pscustomobject]@{ Label = 'DNS'; Value = $dnsValue; Hint = $dnsHint; Dot = $statusColor[$dnsCheck.status] })
-
-    $skewCheck = Check-Of $claude '时钟偏差'
-    $skewValue = if ($null -ne $s.skew) { ("{0} 秒" -f $s.skew) } else { '—' }
-    [void]$items.Add([pscustomobject]@{ Label = '时钟偏差'; Value = $skewValue; Hint = '与网络时间对比'; Dot = $statusColor[$skewCheck.status] })
-
-    $rules = [int]$s.firewall.rules
-    [void]$items.Add([pscustomobject]@{
-            Label = '网络锁'
-            Value = if ($rules -gt 0) { '已启用' } else { '未启用' }
-            Hint  = if ($rules -gt 0) { ("{0} 条规则" -f $rules) } else { '可选 · 严格模式' }
-            Dot   = if ($rules -gt 0) { '#5EEAD4' } else { '#93A5FF' }
-        })
-
+    [void]$items.Add([pscustomobject]@{ Label = 'Veee 代理'; Value = $(if ($Status.proxy.ok) { '已连接' } else { '未连接' }); Hint = $Status.proxy.url; Dot = $(if ($Status.proxy.ok) { '#48B995' } else { '#E9778B' }) })
+    [void]$items.Add([pscustomobject]@{ Label = '出口地区'; Value = $(if ($Status.ip) { "$($Status.ip.region), $($Status.ip.country)" } else { '—' }); Hint = $(if ($Status.ip) { $Status.ip.ip } else { '无法读取' }); Dot = '#8D7FE1' })
+    [void]$items.Add([pscustomobject]@{ Label = '智能分流'; Value = $(if ($Status.routing.Enabled) { if ($Status.routing.Effective) { '运行中' } else { '待修复' } } else { '未启用' }); Hint = "$($Status.routing.Domains.Count) 个直连域名"; Dot = $(if ($Status.routing.Effective) { '#48B995' } elseif ($Status.routing.Enabled) { '#E5AA45' } else { '#A29EB2' }) })
+    $dns = Check-Of $Status.apps.claude 'DNS 出口'
+    [void]$items.Add([pscustomobject]@{ Label = 'DNS 出口'; Value = $(if ($Status.dns) { '已检测' } else { '—' }); Hint = $(if ($Status.dns) { $Status.dns.ip } else { '未返回结果' }); Dot = $statusColor[$dns.status] })
     $ui.EnvTiles.ItemsSource = $items
-    try {
-        $t = [datetime]::Parse($s.generatedAt)
-        Set-Text $ui.EnvMeta ("刷新于 {0}" -f $t.ToString('HH:mm:ss'))
-    } catch { }
+    try { Set-Text $ui.EnvMeta ("刷新于 {0}" -f [datetime]::Parse($Status.generatedAt).ToString('HH:mm:ss')) } catch { }
 }
-
-function Apply-Doctor($s) {
+function Apply-Network($Status) {
+    $route = $Status.routing
+    Set-Dot $ui.NetworkHeroDot $(if ($route.ProxyOk) { '#48B995' } else { '#E9778B' })
+    Set-Text $ui.NetworkHeroTitle $(if ($route.ProxyOk) { 'Veee 已连接' } else { 'Veee 代理未连接' })
+    Set-Text $ui.NetworkHeroSub $(if ($Status.ip) { "出口 $($Status.ip.ip) · $($Status.ip.region), $($Status.ip.country)" } else { '暂时无法读取代理出口' })
+    if ($route.Enabled) {
+        Set-Text $ui.RouteBadgeText $(if ($route.Effective) { '分流运行中' } else { "$($route.MissingRules) 条规则缺失" })
+        Set-Text $ui.BtnRouteToggle $(if ($route.Effective) { '关闭智能分流' } else { '修复分流规则' })
+        Set-Text $ui.NetworkRouteHint $(if ($route.Effective) { "系统绕过规则已生效 · $($route.BypassCount) 条" } else { '点「修复分流规则」重新写入缺失项' })
+    } else {
+        Set-Text $ui.RouteBadgeText '未启用'; Set-Text $ui.BtnRouteToggle '启用智能分流'; Set-Text $ui.NetworkRouteHint '启用前自动备份，关闭不会停止 Veee'
+    }
+    if ($route.AutoConfigUrl) { Set-Text $ui.NetworkRouteHint "检测到 PAC：$($route.AutoConfigUrl)，它可能优先于绕过列表" }
+    $stats = New-Object System.Collections.ArrayList
+    [void]$stats.Add([pscustomobject]@{ Label = 'HTTP 代理'; Value = $(if ($route.ProxyOk) { '可用' } else { '不可用' }); Hint = $route.ProxyUrl })
+    [void]$stats.Add([pscustomobject]@{ Label = 'SOCKS5'; Value = $route.SocksUrl; Hint = '由 Veee 提供' })
+    [void]$stats.Add([pscustomobject]@{ Label = '直连出口'; Value = $(if ($Status.direct) { $Status.direct.country } else { '—' }); Hint = $(if ($Status.direct) { $Status.direct.ip } else { '无法读取' }) })
+    [void]$stats.Add([pscustomobject]@{ Label = 'Veee 进程'; Value = $(if ($route.VeeeRunning) { '正在运行' } else { '未运行' }); Hint = "$($route.VeeeProcesses) 个进程" })
+    $ui.NetworkStats.ItemsSource = $stats
+    $custom = @($route.CustomDomains)
+    $rows = New-Object System.Collections.ArrayList
+    foreach ($domain in @($route.Domains)) {
+        $isCustom = $custom -contains $domain
+        [void]$rows.Add([pscustomobject]@{ Domain = $domain; IsCustom = $isCustom; Kind = $(if ($isCustom) { '自定义' } else { '内置' }); BadgeBg = $(if ($isCustom) { '#E8E2FA' } else { '#F0EEF4' }); BadgeColor = $(if ($isCustom) { '#7563CF' } else { '#9992A3' }) })
+    }
+    $ui.RouteList.ItemsSource = $rows; Set-Text $ui.DomainCount "$($rows.Count) 个域名及其子域名不经过 Veee"
+    if (-not $ui.ProxyPortInput.IsKeyboardFocused) { try { Set-Text $ui.ProxyPortInput ([Uri]$route.ConfiguredUrl).Port } catch { } }
+    Set-Text $ui.SystemProxyText "系统代理：$($route.SystemProxy) · 绕过 $($route.BypassCount) 条"
+    if ($route.LastTest) {
+        $test = $route.LastTest
+        Set-Text $ui.RouteTestMeta ([datetime]::Parse($test.At).ToString('HH:mm:ss'))
+        $lines = @($test.Results | ForEach-Object { "$($_.Name)：$($_.SystemRoute) · HTTP $($_.HttpCode) · $(if ($_.Ok) { '符合预期' } else { '需检查' })" })
+        Set-Text $ui.RouteTestResult ($lines -join "`n")
+        $ui.RouteTestResult.Foreground = Br $(if ($test.Ok) { '#548E7C' } else { '#C57B65' })
+    }
+}
+function Apply-Doctor($Status) {
     foreach ($key in @('claude', 'codex')) {
-        $app = $s.apps.$key
+        $app = $Status.apps.$key
         $list = if ($key -eq 'claude') { $ui.DoctorClaudeList } else { $ui.DoctorCodexList }
         $meta = if ($key -eq 'claude') { $ui.DoctorClaudeMeta } else { $ui.DoctorCodexMeta }
-
-        if (-not $app.installed) {
-            $list.ItemsSource = @([pscustomobject]@{ Name = '未安装'; Detail = $app.error; Dot = '#FB7185' })
-            Set-Text $meta '未安装'
-            continue
-        }
-
+        if (-not $app.installed) { $list.ItemsSource = @([pscustomobject]@{ Name = '未安装'; Detail = $app.error; Dot = '#E9778B' }); Set-Text $meta '未安装'; continue }
         $rows = New-Object System.Collections.ArrayList
-        foreach ($c in $app.checks) {
-            [void]$rows.Add([pscustomobject]@{
-                    Name   = $c.name
-                    Detail = $c.detail
-                    Dot    = $statusColor[$c.status]
-                })
-        }
+        foreach ($check in $app.checks) { [void]$rows.Add([pscustomobject]@{ Name = $check.name; Detail = $check.detail; Dot = $statusColor[$check.status] }) }
         $list.ItemsSource = $rows
-        Set-Text $meta ("v{0} · 通过 {1} · 提醒 {2} · 阻断 {3}" -f $app.version,
-            (@($app.checks | Where-Object { $_.status -eq 'PASS' }).Count),
-            (@($app.checks | Where-Object { $_.status -eq 'WARN' }).Count),
-            (@($app.checks | Where-Object { $_.status -eq 'FAIL' }).Count))
+        Set-Text $meta ("v{0} · 通过 {1} · 提醒 {2} · 阻断 {3}" -f $app.version, @($app.checks | Where-Object status -eq 'PASS').Count, @($app.checks | Where-Object status -eq 'WARN').Count, @($app.checks | Where-Object status -eq 'FAIL').Count)
     }
-    try {
-        $t = [datetime]::Parse($s.generatedAt)
-        Set-Text $ui.DoctorUpdated ("更新于 {0}" -f $t.ToString('HH:mm:ss'))
-    } catch { }
+    try { Set-Text $ui.DoctorUpdated ([datetime]::Parse($Status.generatedAt).ToString('HH:mm:ss')) } catch { }
 }
-
-function Apply-Shield($s) {
-    $rules = [int]$s.firewall.rules
-    if ($rules -gt 0) {
-        Set-Text $ui.LockBadgeText ("已启用 · {0} 条" -f $rules)
-        $ui.LockBadge.Background = Br '#1F5EEAD4'
-        $ui.LockBadgeText.Foreground = Br '#9EE8D2'
-        Set-Text $ui.LockDesc 'Claude 与 Codex 只能访问本机回环，直连 DNS、QUIC、遥测与自动更新均被阻断。'
-        $ui.BtnLockInstall.Content = '重新应用'
-    } else {
-        Set-Text $ui.LockBadgeText '未启用'
-        $ui.LockBadge.Background = Br '#14FFFFFF'
-        $ui.LockBadgeText.Foreground = Br '#8A90B4'
-        Set-Text $ui.LockDesc '只允许 Claude / Codex 访问本机回环，其余出站流量全部阻断。'
-        $ui.BtnLockInstall.Content = '启用网络锁'
-    }
-
-    $tzOk = $s.system.timezone -eq $s.system.expectedTimezone
-    Set-Text $ui.SysTz ("{0} · {1}" -f $s.system.timezone, $(if ($tzOk) { '已对齐' } else { '未对齐' }))
-    $ui.SysTz.Foreground = Br $(if ($tzOk) { '#DCE0F2' } else { '#FBBF24' })
-    $culOk = $s.system.culture -eq $s.system.expectedCulture
-    Set-Text $ui.SysCulture ("{0} · {1}" -f $s.system.culture, $(if ($culOk) { '已对齐' } else { '未对齐' }))
-    $ui.SysCulture.Foreground = Br $(if ($culOk) { '#DCE0F2' } else { '#FBBF24' })
-    $geoOk = [int]$s.system.geoId -eq [int]$s.system.expectedGeoId
-    Set-Text $ui.SysGeo ("{0} · {1}" -f $s.system.geoId, $(if ($geoOk) { '已对齐' } else { '未对齐' }))
-    $ui.SysGeo.Foreground = Br $(if ($geoOk) { '#DCE0F2' } else { '#FBBF24' })
-
-    Set-Text $ui.TrustedClaude $(if ($s.apps.claude.trustedIp) { $s.apps.claude.trustedIp } else { '未锁定' })
-    Set-Text $ui.TrustedCodex $(if ($s.apps.codex.trustedIp) { $s.apps.codex.trustedIp } else { '未锁定' })
-    Set-Text $ui.ProxyUrl $s.proxy.url
-
-    $lockText = if ($rules -gt 0) { '关闭网络锁' } else { '网络锁' }
-    Set-Text $ui.BtnLock $lockText
+function Apply-Shield($Status) {
+    $rules = [int]$Status.firewall.rules
+    Set-Text $ui.LockBadgeText $(if ($rules) { "已启用 · $rules 条" } else { '未启用' })
+    $ui.LockBadge.Background = Br $(if ($rules) { '#E4F4ED' } else { '#F0EDF5' })
+    Set-Text $ui.LockDesc $(if ($rules) { 'Claude 与 Codex 只能访问本机回环，直连 DNS、QUIC、遥测与自动更新均被阻断。' } else { '只允许 Claude / Codex 访问本机回环，其余出站全部阻断。' })
+    Set-Text $ui.BtnLockInstall $(if ($rules) { '重新应用' } else { '启用网络锁' })
+    $tzOk = $Status.system.timezone -eq $Status.system.expectedTimezone
+    Set-Text $ui.SysTz "$($Status.system.timezone) · $(if ($tzOk) { '已对齐' } else { '未对齐' })"
+    $cultureOk = $Status.system.culture -eq $Status.system.expectedCulture
+    Set-Text $ui.SysCulture "$($Status.system.culture) · $(if ($cultureOk) { '已对齐' } else { '未对齐' })"
+    $geoOk = [int]$Status.system.geoId -eq [int]$Status.system.expectedGeoId
+    Set-Text $ui.SysGeo "$($Status.system.geoId) · $(if ($geoOk) { '已对齐' } else { '未对齐' })"
+    Set-Text $ui.TrustedClaude $(if ($Status.apps.claude.trustedRegion) { $Status.apps.claude.trustedRegion } else { '尚未记录' })
+    Set-Text $ui.TrustedCodex $(if ($Status.apps.codex.trustedRegion) { $Status.apps.codex.trustedRegion } else { '尚未记录' })
+    Set-Text $ui.ProxyUrl $Status.proxy.url
 }
-
-function Apply-Status($s) {
-    $script:Status = $s
-    Apply-Header $s
-    Apply-Card 'claude' $s.apps.claude
-    Apply-Card 'codex' $s.apps.codex
-    Apply-Tiles $s
-    Apply-Doctor $s
-    Apply-Shield $s
+function Apply-Status($Status) {
+    $script:Status = $Status
+    Apply-Header $Status; Apply-Card 'claude' $Status.apps.claude; Apply-Card 'codex' $Status.apps.codex
+    Apply-Tiles $Status; Apply-Network $Status; Apply-Doctor $Status; Apply-Shield $Status
 }
-
-# ---------------------------------------------------------------------------
-# 后台任务
-# ---------------------------------------------------------------------------
 
 $script:Timer = New-Object System.Windows.Threading.DispatcherTimer
 $script:Timer.Interval = [TimeSpan]::FromMilliseconds(220)
-
-function Set-Busy([bool]$busy, [string]$text = '') {
-    $script:Busy = $busy
-    foreach ($b in @($ui.BtnClaude, $ui.BtnCodex, $ui.BtnDoctor, $ui.BtnDoctorPage, $ui.BtnRefreshHome,
-            $ui.BtnAlign, $ui.BtnAlign2, $ui.BtnRestore, $ui.BtnRestore2, $ui.BtnTrust, $ui.BtnTrust2,
-            $ui.BtnLock, $ui.BtnLockInstall, $ui.BtnLockRemove)) {
-        $b.IsEnabled = -not $busy
-    }
-    if ($busy) {
-        if ($text) { Set-Text $ui.StatusText $text }
-        $anim = New-Object System.Windows.Media.Animation.DoubleAnimation
-        $anim.From = 0.85
-        $anim.To = 0.0
-        $anim.Duration = [System.Windows.Duration][TimeSpan]::FromMilliseconds(900)
-        $anim.RepeatBehavior = [System.Windows.Media.Animation.RepeatBehavior]::Forever
-        [System.Windows.Media.Animation.Storyboard]::SetTarget($anim, $ui.StatusPulse)
-        [System.Windows.Media.Animation.Storyboard]::SetTargetProperty($anim, (New-Object System.Windows.PropertyPath('Opacity')))
-        $sb = New-Object System.Windows.Media.Animation.Storyboard
-        [void]$sb.Children.Add($anim)
-        $sb.Begin()
-    } else {
-        $ui.StatusPulse.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
-        $ui.StatusPulse.Opacity = 0.25
-    }
+function Set-Busy([bool]$Busy, [string]$Text = '') {
+    $script:Busy = $Busy
+    foreach ($button in @($ui.BtnClaude, $ui.BtnCodex, $ui.BtnDoctor, $ui.BtnDoctorPage, $ui.BtnRefreshHome, $ui.BtnAlign2, $ui.BtnRestore2, $ui.BtnTrust2, $ui.BtnLockInstall, $ui.BtnLockRemove, $ui.BtnNetworkRefresh, $ui.BtnRouteToggle, $ui.BtnRouteTest, $ui.BtnDomainAdd, $ui.BtnDomainRemove, $ui.BtnProxySave)) { $button.IsEnabled = -not $Busy }
+    if ($Busy -and $Text) { Set-Text $ui.StatusText $Text }
+    if (-not $Busy) { $ui.StatusPulse.Opacity = 0 }
 }
-
 function Start-Launcher {
     param([string]$ArgLine, [string]$Kind, [string]$App = '', [switch]$Elevated, [string]$StatusFile = '')
-
     if ($script:Job) { return $false }
-
     $full = '-NoProfile -ExecutionPolicy Bypass -File "{0}" {1}' -f $Launcher, $ArgLine
-
     try {
-        if ($Elevated) {
-            $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $full -Verb RunAs -WindowStyle Hidden -PassThru
-        } else {
-            $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $full -WindowStyle Hidden -PassThru
-        }
-    } catch {
-        Set-Busy $false
-        Show-Toast ("无法启动检查进程：{0}" -f $_.Exception.Message) 'fail'
-        return $false
-    }
-
-    $script:Job = [pscustomobject]@{
-        Proc       = $p
-        Kind       = $Kind
-        App        = $App
-        StatusFile = $StatusFile
-        Elevated   = [bool]$Elevated
-        Started    = Get-Date
-    }
+        if ($Elevated) { $process = Start-Process powershell.exe -ArgumentList $full -Verb RunAs -WindowStyle Hidden -PassThru }
+        else { $process = Start-Process powershell.exe -ArgumentList $full -WindowStyle Hidden -PassThru }
+    } catch { Set-Busy $false; Show-Toast "操作已取消：$($_.Exception.Message)" 'warn'; return $false }
+    $script:Job = [pscustomobject]@{ Proc = $process; Kind = $Kind; App = $App; StatusFile = $StatusFile; Started = Get-Date }
     return $true
 }
-
-function Get-LogTailText([int]$count = 4) {
+function Get-LogTailText([int]$Count = 4) {
     try {
         if (-not (Test-Path $LogPath)) { return '' }
-        $lines = @([IO.File]::ReadAllLines($LogPath, [Text.Encoding]::UTF8) | Select-Object -Last $count)
+        $lines = @([IO.File]::ReadAllLines($LogPath, [Text.Encoding]::UTF8) | Select-Object -Last $Count)
         $out = @()
         foreach ($line in $lines) {
-            try {
-                $e = $line | ConvertFrom-Json
-                $senior = if ($e.event) { $e.event } else { '?' }
-                $parts = @()
-                foreach ($k in @('app', 'ip', 'country', 'ok', 'error', 'failures')) {
-                    if ($null -ne $e.$k) { $parts += ("{0}={1}" -f $k, $e.$k) }
-                }
-                $out += ("{0} {1}" -f $senior, ($parts -join ' '))
-            } catch { }
+            try { $entry = $line | ConvertFrom-Json; $out += "$($entry.event) $($entry.error)" } catch { }
         }
-        return ($out -join "`n")
-    } catch {
-        return ''
-    }
+        return $out -join "`n"
+    } catch { return '' }
 }
-
 function Start-StatusRefresh([int]$MaxAge = 45) {
     if ($script:Job) { return }
     $file = Join-Path $env:TEMP ('aiguard-status-' + [guid]::NewGuid().ToString('N') + '.json')
     Set-Busy $true '正在检测环境…'
-    $arg = '-Action status -StatusFile "{0}" -NonInteractive -MaxAge {1}' -f $file, $MaxAge
-    if (-not (Start-Launcher -ArgLine $arg -Kind 'status' -StatusFile $file)) { return }
-    $script:Job.StatusFile = $file
+    [void](Start-Launcher -ArgLine "-Action status -StatusFile `"$file`" -NonInteractive -MaxAge $MaxAge" -Kind status -StatusFile $file)
 }
-
-function Start-Launch([string]$key, [switch]$CloseRunning, [switch]$AcceptNewIp) {
+function Start-Launch([string]$Key, [switch]$CloseRunning, [switch]$AcceptNewRegion) {
     if ($script:Job) { return }
-    $arg = '-Action launch -App {0} -NonInteractive' -f $key
-    if ($CloseRunning) { $arg += ' -CloseRunning' }
-    if ($AcceptNewIp) { $arg += ' -AcceptNewIp' }
-    Set-Busy $true '正在启动…'
-    [void](Start-Launcher -ArgLine $arg -Kind 'launch' -App $key)
+    $args = "-Action launch -App $Key -NonInteractive"
+    if ($CloseRunning) { $args += ' -CloseRunning' }
+    if ($AcceptNewRegion) { $args += ' -AcceptNewRegion' }
+    Set-Busy $true '正在安全启动…'; [void](Start-Launcher -ArgLine $args -Kind launch -App $Key)
 }
-
-function Start-Action([string]$action, [string]$label) {
+function Start-Action {
+    param([string]$Action, [string]$Label, [string]$ExtraArgs = '', [switch]$Elevated, [string]$Kind = 'action', [string]$StatusFile = '')
     if ($script:Job) { return }
-    $arg = '-Action {0} -NonInteractive -Force' -f $action
-    Set-Busy $true $label
-    [void](Start-Launcher -ArgLine $arg -Kind 'action' -App $action -Elevated)
+    Set-Busy $true $Label
+    [void](Start-Launcher -ArgLine "-Action $Action -NonInteractive -Force $ExtraArgs" -Kind $Kind -App $Action -Elevated:$Elevated -StatusFile $StatusFile)
 }
-
 function Complete-Job {
-    $job = $script:Job
-    if ($null -eq $job) { return }
-    if (-not $job.Proc.HasExited) { return }
-    $code = 0
-    try { $code = $job.Proc.ExitCode } catch { $code = -1 }
-    $tail = Get-LogTailText 5
-
-    $script:Job = $null
-    Set-Busy $false
-    if ($script:Status) { Apply-Header $script:Status }
-
-    switch ($job.Kind) {
-        'status' {
-            $ok = $false
-            if ($job.StatusFile -and (Test-Path $job.StatusFile)) {
-                try {
-                    $s = [IO.File]::ReadAllText($job.StatusFile, [Text.Encoding]::UTF8) | ConvertFrom-Json
-                    Apply-Status $s
-                    $ok = $true
-                } catch { }
-                try { Remove-Item $job.StatusFile -Force -ErrorAction SilentlyContinue } catch { }
-            }
-            if (-not $ok) {
-                Show-Toast '读取环境状态失败' 'fail'
-                Set-Text $ui.StatusText '检测失败'
-            }
+    $job = $script:Job; if ($null -eq $job -or -not $job.Proc.HasExited) { return }
+    $code = 0; try { $code = $job.Proc.ExitCode } catch { $code = -1 }
+    $tail = Get-LogTailText 5; $script:Job = $null; Set-Busy $false
+    if ($job.Kind -eq 'status') {
+        $ok = $false
+        if ($job.StatusFile -and (Test-Path $job.StatusFile)) {
+            try { Apply-Status ([IO.File]::ReadAllText($job.StatusFile, [Text.Encoding]::UTF8) | ConvertFrom-Json); $ok = $true } catch { Trace $_.Exception.ToString() }
+            Remove-Item $job.StatusFile -Force -ErrorAction SilentlyContinue
         }
-        'launch' {
-            if ($code -eq 0) {
-                $name = if ($job.App -eq 'claude') { 'Claude' } else { 'Codex' }
-                Show-Toast ("{0} 已启动，代理与隐私参数已生效" -f $name) 'ok'
-                Start-StatusRefresh -MaxAge 600
-            } else {
-                $reason = switch ($code) {
-                    2 { '体检没有通过，已按严格模式阻止启动。' }
-                    3 { '需要你确认的项没有确认（出口 IP 变了，或应用还在运行）。' }
-                    4 { '启动器没能把应用拉起来，请查看日志。' }
-                    default { '启动器返回了异常状态。' }
-                }
-                Show-Message '启动被拦截' ("{0}`n`n点击「重新检测」可以看到当前实时状态。`n`n最近记录：`n{1}" -f $reason, $tail) '知道了'
-            }
-        }
-        'action' {
-            $labelMap = @{
-                'align'       = '系统对齐'
-                'restore'     = '恢复系统'
-                'lock-install' = '网络锁'
-                'lock-remove' = '移除网络锁'
-                'trust-ip'    = '信任当前 IP'
-            }
-            $name = $labelMap[$job.App]
-            if ($code -eq 0) {
-                Show-Toast ("{0} 已完成" -f $name) 'ok'
-                Start-StatusRefresh -MaxAge 0
-            } else {
-                Show-Message ("{0} 未完成" -f $name) ("返回代码 {0}。`n`n最近记录：`n{1}" -f $code, $tail) '知道了'
-            }
-        }
+        if (-not $ok) { Show-Toast '读取环境状态失败' 'fail'; Set-Text $ui.StatusText '检测失败' }
+        return
     }
+    if ($job.Kind -eq 'launch') {
+        if ($code -eq 0) { Show-Toast "$(if ($job.App -eq 'claude') { 'Claude' } else { 'Codex' }) 已启动，地区策略与分流已生效" 'ok'; Start-StatusRefresh 600 }
+        else {
+            $reason = switch ($code) { 2 { '体检存在阻断项。' } 3 { '地区变化或重启操作尚未确认。' } 4 { '应用未能启动，请查看日志。' } default { '启动器返回异常状态。' } }
+            Show-Message '启动未完成' "$reason`n`n最近记录：`n$tail"
+        }
+        return
+    }
+    if ($job.Kind -eq 'route-test') {
+        if ($job.StatusFile -and (Test-Path $job.StatusFile)) {
+            try {
+                $result = [IO.File]::ReadAllText($job.StatusFile, [Text.Encoding]::UTF8) | ConvertFrom-Json
+                if ($script:Status) { $script:Status.routing.LastTest = $result; Apply-Network $script:Status }
+                Show-Toast $(if ($result.Ok) { '分流验证通过：Kimi 直连，Claude 走 Veee' } else { '分流已测试，但结果不完全符合预期' }) $(if ($result.Ok) { 'ok' } else { 'warn' })
+            } catch { }
+            Remove-Item $job.StatusFile -Force -ErrorAction SilentlyContinue
+        }
+        if ($code -ne 0 -and -not (Test-Path $job.StatusFile)) { Show-Message '分流测试未完成' "返回代码 $code`n`n$tail" }
+        Start-StatusRefresh 600; return
+    }
+    $labels = @{ align = '系统对齐'; restore = '恢复系统'; 'lock-install' = '网络锁'; 'lock-remove' = '移除网络锁'; 'trust-region' = '记录可信地区'; 'trust-ip' = '记录可信地区'; 'route-enable' = '智能分流'; 'route-disable' = '关闭分流'; 'route-add' = '添加域名'; 'route-remove' = '移除域名'; 'proxy-save' = '保存代理端口' }
+    $name = $labels[$job.App]
+    if ($code -eq 0) { Show-Toast "$name 已完成" 'ok'; Start-StatusRefresh 600 }
+    else { Show-Message "$name 未完成" "返回代码 $code。`n`n最近记录：`n$tail" }
 }
+$script:Timer.Add_Tick({ if ($script:Job) { Complete-Job } }); $script:Timer.Start()
 
-$script:Timer.Add_Tick({
-    if ($script:Job) { Complete-Job }
-})
-$script:Timer.Start()
-
-# ---------------------------------------------------------------------------
-# 日志
-# ---------------------------------------------------------------------------
-
-$eventNames = @{
-    'launch-ok'          = '启动成功'
-    'launch-blocked'     = '启动被拦截'
-    'launch-failed'      = '启动失败'
-    'launch-abort-ip'    = 'IP 变化中止'
-    'launch-not-detected' = '未检测到窗口'
-    'doctor'             = '环境体检'
-    'align'              = '系统对齐'
-    'restore'            = '恢复系统'
-    'lock-install'       = '安装网络锁'
-    'lock-remove'        = '移除网络锁'
-    'trust-ip'           = '信任 IP'
-    'activate'           = '激活应用'
-    'fatal'              = '错误'
-}
-
-$logKeyNames = @{
-    'app'      = '应用'
-    'ip'       = 'IP'
-    'timezone' = '时区'
-    'country'  = '国家'
-    'failures' = '失败项'
-    'count'    = '数量'
-    'version'  = '版本'
-    'ok'       = '结果'
-    'error'    = '错误'
-}
-
-function Format-LogDetail($entry) {
+$eventNames = @{ 'launch-ok' = '启动成功'; 'launch-blocked' = '启动被拦截'; 'launch-failed' = '启动失败'; 'launch-abort-region' = '地区变化中止'; 'launch-not-detected' = '未检测到窗口'; doctor = '环境体检'; align = '系统对齐'; restore = '恢复系统'; 'lock-install' = '安装网络锁'; 'lock-remove' = '移除网络锁'; 'trust-region' = '记录可信地区'; 'route-enable' = '启用智能分流'; 'route-disable' = '关闭智能分流'; 'route-add' = '添加直连域名'; 'route-remove' = '移除直连域名'; 'route-test' = '分流自检'; 'proxy-save' = '保存代理端口'; activate = '激活应用'; fatal = '错误' }
+$logKeyNames = @{ app = '应用'; ip = 'IP'; timezone = '时区'; country = '国家'; region = '地区'; domain = '域名'; domains = '域名数'; proxy = '代理'; failures = '失败项'; count = '数量'; version = '版本'; ok = '结果'; error = '错误'; kimi = 'Kimi'; claude = 'Claude' }
+function Format-LogDetail($Entry) {
     $parts = @()
-    foreach ($k in @('app', 'ip', 'timezone', 'country', 'failures', 'count', 'version', 'ok', 'error')) {
-        $v = $entry.$k
-        if ($null -eq $v -or "$v" -eq '') { continue }
-        if ($v -is [array]) { $v = ($v -join ' / ') }
-        if ($k -eq 'app') {
-            if ($v -eq 'claude') { $v = 'Claude' } elseif ($v -eq 'codex') { $v = 'Codex' }
-        }
-        $label = if ($logKeyNames.ContainsKey($k)) { $logKeyNames[$k] } else { $k }
-        $parts += ("{0} {1}" -f $label, $v)
+    foreach ($key in @('app', 'ip', 'country', 'region', 'domain', 'domains', 'proxy', 'failures', 'count', 'version', 'ok', 'kimi', 'claude', 'error')) {
+        $value = $Entry.$key; if ($null -eq $value -or "$value" -eq '') { continue }
+        if ($value -is [array]) { $value = $value -join ' / ' }
+        if ($key -eq 'app') { if ($value -eq 'claude') { $value = 'Claude' } elseif ($value -eq 'codex') { $value = 'Codex' } }
+        $label = if ($logKeyNames.ContainsKey($key)) { $logKeyNames[$key] } else { $key }
+        $parts += "$label $value"
     }
-    return ($parts -join '   ·   ')
+    return $parts -join '   ·   '
 }
-
 function Refresh-Logs {
     $rows = New-Object System.Collections.ArrayList
     if (Test-Path $LogPath) {
         try {
-            $lines = [IO.File]::ReadAllLines($LogPath, [Text.Encoding]::UTF8)
-            $take = @($lines | Select-Object -Last 120)
-            [array]::Reverse($take)
+            $take = @([IO.File]::ReadAllLines($LogPath, [Text.Encoding]::UTF8) | Select-Object -Last 120); [array]::Reverse($take)
             foreach ($line in $take) {
                 if (-not $line.Trim()) { continue }
                 try {
-                    $e = $line | ConvertFrom-Json
-                    $t = [datetime]::Parse($e.ts).ToString('MM-dd HH:mm:ss')
-                    $ev = if ($eventNames.ContainsKey($e.event)) { $eventNames[$e.event] } else { $e.event }
-                    $tone = switch -Wildcard ($e.event) {
-                        'launch-ok' { '#9EE8D2' }
-                        'launch-blocked' { '#FB7185' }
-                        'launch-failed' { '#FB7185' }
-                        'fatal' { '#FB7185' }
-                        'lock-*' { '#C4B5FD' }
-                        'align' { '#C4B5FD' }
-                        'restore' { '#FBBF24' }
-                        'trust-ip' { '#93A5FF' }
-                        default { '#A8AECF' }
-                    }
-                    [void]$rows.Add([pscustomobject]@{
-                            Time   = $t
-                            Action = $ev
-                            Detail = (Format-LogDetail $e)
-                            Tone   = $tone
-                        })
+                    $entry = $line | ConvertFrom-Json
+                    $tone = switch -Wildcard ($entry.event) { 'launch-ok' { '#399A7B' } 'route-enable' { '#399A7B' } 'launch-*' { '#D36F82' } fatal { '#D36F82' } 'route-*' { '#7462CD' } 'lock-*' { '#8B70C9' } default { '#888091' } }
+                    [void]$rows.Add([pscustomobject]@{ Time = [datetime]::Parse($entry.ts).ToString('MM-dd HH:mm:ss'); Action = $(if ($eventNames.ContainsKey($entry.event)) { $eventNames[$entry.event] } else { $entry.event }); Detail = Format-LogDetail $entry; Tone = $tone })
                 } catch { }
             }
         } catch { }
     }
-    if ($rows.Count -eq 0) {
-        [void]$rows.Add([pscustomobject]@{ Time = ''; Action = '暂无记录'; Detail = '完成一次体检或启动后，这里会出现记录'; Tone = '#666C8E' })
-    }
+    if ($rows.Count -eq 0) { [void]$rows.Add([pscustomobject]@{ Time = ''; Action = '暂无记录'; Detail = '完成一次体检或启动后，这里会出现记录'; Tone = '#AAA3B0' }) }
     $ui.LogList.ItemsSource = $rows
 }
 
-# ---------------------------------------------------------------------------
-# 交互
-# ---------------------------------------------------------------------------
-
-function Invoke-LaunchFlow([string]$key) {
+function Invoke-LaunchFlow([string]$Key) {
     if ($script:Job) { return }
-    $s = $script:Status
-    if (-not $s) { Show-Toast '还在读取环境状态，请稍候' 'warn'; return }
-
-    $app = $s.apps.$key
-    $name = if ($key -eq 'claude') { 'Claude' } else { 'Codex' }
-
-    if (-not $app.installed) {
-        Show-Message ("找不到 {0}" -f $name) '应用未安装或包信息读取失败，请确认 Microsoft Store 版本已安装。'
-        return
+    $status = $script:Status; if (-not $status) { Show-Toast '还在读取环境状态，请稍候' 'warn'; return }
+    $app = $status.apps.$Key; $name = if ($Key -eq 'claude') { 'Claude' } else { 'Codex' }
+    if (-not $app.installed) { Show-Message "找不到 $name" '请确认 Microsoft Store 版本已经安装。'; return }
+    $blocking = @($app.checks | Where-Object { $_.status -eq 'FAIL' -and $_.name -ne '地区一致' })
+    if ($blocking.Count -gt 0) {
+        $lines = @($blocking | ForEach-Object { "· $($_.name)：$($_.detail)" })
+        Show-Confirm -Title "$name 的体检未通过" -Message "以下项目需要先处理：`n`n$($lines -join "`n")" -OkText '查看体检报告' -OnOk { Show-Page 'doctor' }; return
     }
-
-    if ([int]$app.failures -gt 0) {
-        $lines = @($app.checks | Where-Object { $_.status -eq 'FAIL' } | ForEach-Object { "· {0}：{1}" -f $_.name, $_.detail })
-        Show-Confirm -Title ("{0} 的体检未通过" -f $name) `
-            -Message (("按严格模式，以下项目必须先处理：`n`n{0}`n`n处理完再点「一键体检」复查。" -f ($lines -join "`n"))) `
-            -OkText '查看体检报告' `
-            -OnOk { Show-Page 'doctor' }
-        return
+    $needClose = [int]$app.running -gt 0; $needRegion = [bool]$app.regionChanged
+    if ($needClose -and $needRegion) {
+        Show-Confirm -Title "$name 需要重启并确认地区" -Message "当前实例需要重启才能更新参数。`n`n出口地区变为 $($status.ip.region), $($status.ip.country)，确认切换后继续。" -OkText '确认并重启' -OnOk ({ Start-Launch $Key -CloseRunning -AcceptNewRegion }.GetNewClosure()); return
     }
-
-    $needClose = [int]$app.running -gt 0
-    $needTrust = [bool]$app.ipChanged
-
-    if ($needClose -and $needTrust) {
-        Show-Confirm -Title ("{0} 正在运行" -f $name) `
-            -Message ("新启动不会把代理参数注入已运行的实例，需要先关闭。`n`n同时出口 IP 与上次记录不同：`n上次 {0} → 本次 {1}。`n同账号频繁换 IP 是主要封号风险。" -f $app.trustedIp, $s.ip.ip) `
-            -OkText '关闭并启动' -OnOk ({ Start-Launch $key -CloseRunning -AcceptNewIp }.GetNewClosure())
-        return
-    }
-    if ($needClose) {
-        Show-Confirm -Title ("{0} 正在运行" -f $name) `
-            -Message '新启动不会把代理参数注入已运行的实例。是否关闭当前实例并重新启动？' `
-            -OkText '关闭并重启' -OnOk ({ Start-Launch $key -CloseRunning }.GetNewClosure())
-        return
-    }
-    if ($needTrust) {
-        Show-Confirm -Title '出口 IP 已变化' `
-            -Message ("上次记录 {0}，本次 {1}（{2}, {3}）。`n`n如果这就是你的固定节点，可以信任并继续；否则先检查代理。" -f $app.trustedIp, $s.ip.ip, $s.ip.city, $s.ip.country) `
-            -OkText '信任并启动' -OnOk ({ Start-Launch $key -AcceptNewIp }.GetNewClosure())
-        return
-    }
-
-    Start-Launch $key
+    if ($needClose) { Show-Confirm -Title "$name 正在运行" -Message '只有重启后，新的代理、地区策略和分流参数才会生效。是否关闭当前实例并重启？' -OkText '关闭并重启' -OnOk ({ Start-Launch $Key -CloseRunning }.GetNewClosure()); return }
+    if ($needRegion) { Show-Confirm -Title '出口地区已变化' -Message "本次出口为 $($status.ip.region), $($status.ip.country)（$($status.ip.ip)）。`n`n同地区换 IP 不会弹出此确认；只有跨国家或州/省才需要确认。" -OkText '接受新地区并启动' -OnOk ({ Start-Launch $Key -AcceptNewRegion }.GetNewClosure()); return }
+    Start-Launch $Key
 }
-
-$ui.BtnClaude.Add_Click({ Invoke-LaunchFlow 'claude' })
-$ui.BtnCodex.Add_Click({ Invoke-LaunchFlow 'codex' })
-
-$ui.BtnRefreshHome.Add_Click({ Start-StatusRefresh -MaxAge 0 })
-$ui.BtnDoctor.Add_Click({ Start-StatusRefresh -MaxAge 0 })
-$ui.BtnDoctorPage.Add_Click({ Start-StatusRefresh -MaxAge 0 })
-$ui.BtnRefreshLogs.Add_Click({ Refresh-Logs })
-
-$ui.BtnAlign.Add_Click({
-    Show-Confirm -Title '对齐系统设置' -Message "将把系统时区设为 Pacific Standard Time、区域设为 en-US、国家设为 244（美国）。`n`n这会改动系统级设置，需要管理员权限，原设置会自动备份。" -OkText '开始对齐' -OnOk { Start-Action 'align' '正在对齐系统…' }
-})
-$ui.BtnAlign2.Add_Click({ $ui.BtnAlign.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) })
-
-$ui.BtnRestore.Add_Click({
-    Show-Confirm -Title '恢复系统原设置' -Message '将把时区、区域、国家恢复成首次对齐前的备份值。' -OkText '恢复' -OnOk { Start-Action 'restore' '正在恢复系统设置…' }
-})
-$ui.BtnRestore2.Add_Click({ $ui.BtnRestore.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) })
-
-$ui.BtnTrust.Add_Click({
-    $s = $script:Status
-    $ipText = if ($s -and $s.ip) { ("{0}（{1}, {2}）" -f $s.ip.ip, $s.ip.city, $s.ip.country) } else { '当前 IP' }
-    Show-Confirm -Title '信任当前出口 IP' -Message ("把 {0} 记为 Claude 与 Codex 的固定节点。`n`n只有确认这是长期固定节点时才建议这样做，频繁更换 IP 反而是风险。" -f $ipText) -OkText '信任' -OnOk { Start-Action 'trust-ip' '正在记录…' }
-})
-$ui.BtnTrust2.Add_Click({ $ui.BtnTrust.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) })
-
-$ui.BtnLock.Add_Click({
-    $s = $script:Status
-    $installed = $s -and ([int]$s.firewall.rules -gt 0)
-    if ($installed) {
-        Show-Confirm -Title '移除网络锁' -Message '移除后应用可以直连更新与遥测，环境约束会变弱。' -OkText '移除' -OnOk { Start-Action 'lock-remove' '正在移除网络锁…' }
-    } else {
-        Show-Page 'shield'
-    }
-})
-
+$ui.BtnClaude.Add_Click({ Invoke-LaunchFlow 'claude' }); $ui.BtnCodex.Add_Click({ Invoke-LaunchFlow 'codex' })
+$ui.BtnClaudeDoctor.Add_Click({ Show-Page 'doctor' }); $ui.BtnCodexDoctor.Add_Click({ Show-Page 'doctor' })
+$ui.BtnRefreshHome.Add_Click({ Start-StatusRefresh 0 }); $ui.BtnDoctor.Add_Click({ Start-StatusRefresh 0 }); $ui.BtnDoctorPage.Add_Click({ Start-StatusRefresh 0 }); $ui.BtnNetworkRefresh.Add_Click({ Start-StatusRefresh 0 })
+$ui.BtnNetwork.Add_Click({ Show-Page 'network' }); $ui.BtnLogs.Add_Click({ Show-Page 'log' }); $ui.BtnRefreshLogs.Add_Click({ Refresh-Logs })
+$ui.BtnAlign2.Add_Click({ Show-Confirm -Title '对齐系统设置' -Message "将把系统时区设为 Pacific Standard Time、区域设为 en-US、国家设为美国。`n`n需要管理员权限，原设置会自动备份。" -OkText '开始对齐' -OnOk { Start-Action align '正在对齐系统…' -Elevated } })
+$ui.BtnRestore2.Add_Click({ Show-Confirm -Title '恢复系统原设置' -Message '将时区、区域和国家恢复为首次对齐前的备份值。' -OkText '恢复' -OnOk { Start-Action restore '正在恢复…' -Elevated } })
+$ui.BtnTrust2.Add_Click({ Show-Confirm -Title '记录当前可信地区' -Message "将当前国家与州/省设为 Claude 和 Codex 的可信地区。`n`n之后同地区换 IP 不再要求确认。" -OkText '记录当前地区' -OnOk { Start-Action trust-region '正在记录地区…' } })
 $ui.BtnLockInstall.Add_Click({
-    $s = $script:Status
-    $installed = $s -and ([int]$s.firewall.rules -gt 0)
-    if ($installed) {
-        Show-Confirm -Title '重新应用网络锁' -Message '将先删除旧的 AI Guard 规则，再按当前安装路径重新写入。' -OkText '重新应用' -OnOk { Start-Action 'lock-install' '正在应用网络锁…' }
-    } else {
-        Show-Confirm -Title '启用网络锁' -Message "只允许 Claude 与 Codex 访问本机回环地址，其余出站流量全部阻断。`n`n副作用：应用无法自动更新，语音与视频通话可能不可用。更新 Store 应用前请先移除。" -OkText '启用' -OnOk { Start-Action 'lock-install' '正在应用网络锁…' }
-    }
+    $installed = $script:Status -and [int]$script:Status.firewall.rules -gt 0
+    Show-Confirm -Title $(if ($installed) { '重新应用网络锁' } else { '启用可选网络锁' }) -Message "只允许 Claude 与 Codex 访问本机回环，其余出站全部阻断。`n`n副作用：无法自动更新，语音和视频通话可能不可用。" -OkText $(if ($installed) { '重新应用' } else { '启用' }) -OnOk { Start-Action lock-install '正在应用网络锁…' -Elevated }
 })
-
 $ui.BtnLockRemove.Add_Click({
-    $s = $script:Status
-    if (-not $s -or [int]$s.firewall.rules -eq 0) { Show-Toast '当前没有安装网络锁' 'info'; return }
-    Show-Confirm -Title '移除网络锁' -Message '移除后应用可以直连更新与遥测。' -OkText '移除' -OnOk { Start-Action 'lock-remove' '正在移除网络锁…' }
+    if (-not $script:Status -or [int]$script:Status.firewall.rules -eq 0) { Show-Toast '当前没有安装网络锁'; return }
+    Show-Confirm -Title '移除网络锁' -Message '移除后应用可以直连更新与遥测。' -OkText '移除' -OnOk { Start-Action lock-remove '正在移除…' -Elevated }
 })
-
-$ui.BtnOpenConfig.Add_Click({
-    try { Start-Process notepad.exe $ConfigPath } catch {
-        Start-Process explorer.exe "/select,`"$ConfigPath`""
-    }
+$ui.BtnRouteToggle.Add_Click({
+    if (-not $script:Status) { return }
+    if ($script:Status.routing.Enabled) { Show-Confirm -Title '关闭智能分流' -Message "将恢复启用前的绕过列表和 NO_PROXY。`n`n不会关闭 Veee，也不会改变当前代理端口。" -OkText '关闭分流' -OnOk { Start-Action route-disable '正在恢复绕过规则…' } }
+    else { Start-Action route-enable '正在启用智能分流…' }
 })
-$ui.BtnOpenFolder.Add_Click({ Start-Process explorer.exe $RootDir })
-$ui.BtnOpenLogDir.Add_Click({ Start-Process explorer.exe (Join-Path $RootDir 'logs') })
-$ui.BtnLogs.Add_Click({ Show-Page 'log' })
-
-$win.Add_KeyDown({
-    param($s, $e)
-    if ($e.Key -eq 'Escape') {
-        if ($ui.Overlay.Visibility -eq 'Visible') { Hide-Overlay }
-    }
+$ui.BtnRouteTest.Add_Click({
+    if (-not $script:Status.routing.Enabled) { Show-Toast '请先启用智能分流' 'warn'; return }
+    $file = Join-Path $env:TEMP ('aiguard-route-' + [guid]::NewGuid().ToString('N') + '.json')
+    Start-Action route-test '正在真实测试 Kimi / Claude…' -Kind route-test -StatusFile $file -ExtraArgs "-StatusFile `"$file`""
 })
-
-# --- overlay ok dispatches to stored callback ---
-$ui.BtnOverlayOk.Add_Click({
-    $cb = $script:OverlayOk
-    $script:OverlayOk = $null
-    Hide-Overlay
-    if ($cb) { & $cb }
+$ui.BtnDomainAdd.Add_Click({
+    $domain = $ui.DomainInput.Text.Trim().ToLowerInvariant()
+    if (-not $domain) { Show-Toast '先输入一个域名，例如 example.com' 'warn'; return }
+    if ($domain.Contains(' ') -or $domain.Contains('/')) { Show-Toast '只填写域名，不要带路径或空格' 'warn'; return }
+    Start-Action route-add '正在添加直连域名…' -ExtraArgs "-Domain `"$domain`""
+    $ui.DomainInput.Clear()
 })
-
-# ---------------------------------------------------------------------------
-# 启动
-# ---------------------------------------------------------------------------
-
-$autoTimer = New-Object System.Windows.Threading.DispatcherTimer
-$autoTimer.Interval = [TimeSpan]::FromSeconds(300)
-$autoTimer.Add_Tick({
-    if (-not $script:Job -and -not $script:Busy) { Start-StatusRefresh -MaxAge 240 }
+$ui.BtnDomainRemove.Add_Click({
+    $selected = $ui.RouteList.SelectedItem
+    if (-not $selected) { Show-Toast '先在名单里选中一个自定义域名' 'warn'; return }
+    if (-not $selected.IsCustom) { Show-Toast '这是内置域名，可在 config.json 中调整' 'warn'; return }
+    Show-Confirm -Title '移除直连域名' -Message "移除 $($selected.Domain) 后，该域名及其子域名会重新走 Veee。" -OkText '移除' -OnOk ({ Start-Action route-remove '正在移除域名…' -ExtraArgs "-Domain `"$($selected.Domain)`"" }.GetNewClosure())
 })
-$autoTimer.Start()
+$ui.BtnProxySave.Add_Click({
+    $port = 0
+    if (-not [int]::TryParse($ui.ProxyPortInput.Text, [ref]$port) -or $port -lt 1 -or $port -gt 65535) { Show-Toast '请输入 1–65535 的有效端口' 'warn'; return }
+    Show-Confirm -Title '保存 Veee HTTP 端口' -Message "将使用 http://127.0.0.1:$port，并同步到系统代理、应用启动参数和用户代理环境变量。`n`n请确认它与 Veee 的实际 HTTP 端口一致。" -OkText '保存端口' -OnOk ({ Start-Action proxy-save '正在保存端口…' -ExtraArgs "-ProxyUrl `"http://127.0.0.1:$port`"" }.GetNewClosure())
+})
+$ui.BtnOpenVeee.Add_Click({
+    try {
+        $process = Get-Process -Name Veee -ErrorAction SilentlyContinue | Where-Object Path | Select-Object -First 1
+        if ($process) { Start-Process $process.Path }
+        else {
+            $app = Get-StartApps | Where-Object Name -match '^Veee' | Select-Object -First 1
+            if ($app) { Start-Process "shell:AppsFolder\$($app.AppID)" } else { Show-Toast '没有找到 Veee，请先启动或安装' 'warn' }
+        }
+    } catch { Show-Toast '无法打开 Veee' 'fail' }
+})
+$ui.BtnOpenConfig.Add_Click({ try { Start-Process notepad.exe $ConfigPath } catch { Start-Process explorer.exe "/select,`"$ConfigPath`"" } })
+$ui.BtnOpenFolder.Add_Click({ Start-Process explorer.exe $RootDir }); $ui.BtnOpenLogDir.Add_Click({ Start-Process explorer.exe (Join-Path $RootDir 'logs') })
+$win.Add_KeyDown({ param($s, $e) if ($e.Key -eq 'Escape' -and $ui.Overlay.Visibility -eq 'Visible') { Hide-Overlay } })
+$ui.DomainInput.Add_KeyDown({ param($s, $e) if ($e.Key -eq 'Return') { $ui.BtnDomainAdd.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) } })
 
+$autoTimer = New-Object System.Windows.Threading.DispatcherTimer; $autoTimer.Interval = [TimeSpan]::FromSeconds(300)
+$autoTimer.Add_Tick({ if (-not $script:Job -and -not $script:Busy) { Start-StatusRefresh 240 } }); $autoTimer.Start()
 $win.Add_Activated({
-    if (-not $script:Booted) { return }
-    if ($script:Job -or $script:Busy) { return }
+    if (-not $script:Booted -or $script:Job -or $script:Busy) { return }
     $stale = $true
-    if ($script:Status -and $script:Status.generatedAt) {
-        try {
-            $age = ((Get-Date) - [datetime]::Parse($script:Status.generatedAt)).TotalSeconds
-            $stale = $age -gt 90
-        } catch { }
-    }
-    if ($stale) { Start-StatusRefresh -MaxAge 30 }
+    if ($script:Status) { try { $stale = ((Get-Date) - [datetime]::Parse($script:Status.generatedAt)).TotalSeconds -gt 90 } catch { } }
+    if ($stale) { Start-StatusRefresh 30 }
 })
-
 $win.Add_Loaded({
-    Trace 'loaded enter'
-    Show-Page $StartPage
-    Trace 'page shown'
-    Fade-In $ui.WindowRoot 360
-
+    Show-Page $StartPage; Fade-In $ui.WindowRoot 320
     if ($SyncStatus -or $CaptureTo) {
         Set-Busy $true '正在检测环境…'
-        Trace 'busy on'
         $file = Join-Path $env:TEMP ('aiguard-capture-' + [guid]::NewGuid().ToString('N') + '.json')
-        $full = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Action status -StatusFile "{1}" -NonInteractive -MaxAge {2}' -f $Launcher, $file, $(if ($SyncStatus) { 0 } else { 45 })
-        $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $full -WindowStyle Hidden -PassThru -Wait
-        Trace 'status done'
-        if (Test-Path $file) {
-            try { Apply-Status ([IO.File]::ReadAllText($file, [Text.Encoding]::UTF8) | ConvertFrom-Json) } catch { Trace ('apply fail: ' + $_.Exception.Message) }
-            Remove-Item $file -Force -ErrorAction SilentlyContinue
-        }
-        Set-Busy $false
-        Trace 'status applied'
-    } else {
-        Start-StatusRefresh -MaxAge 45
-    }
+        $args = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Action status -StatusFile "{1}" -NonInteractive -MaxAge {2}' -f $Launcher, $file, $(if ($SyncStatus) { 0 } else { 45 })
+        [void](Start-Process powershell.exe -ArgumentList $args -WindowStyle Hidden -PassThru -Wait)
+        if (Test-Path $file) { try { Apply-Status ([IO.File]::ReadAllText($file, [Text.Encoding]::UTF8) | ConvertFrom-Json) } catch { Trace $_.Exception.ToString() }; Remove-Item $file -Force -ErrorAction SilentlyContinue }
+        Set-Busy $false; if ($script:Status) { Apply-Header $script:Status }
+    } else { Start-StatusRefresh 45 }
     $script:Booted = $true
 })
-
 if ($CaptureTo) {
-    Trace 'capture start'
-    $win.Show()
-    Pump 700
-    Trace 'window shown'
-    $win.Dispatcher.Invoke([System.Windows.Threading.DispatcherPriority]::ApplicationIdle, [action]{})
-    Pump 200
-    $rtb = New-Object System.Windows.Media.Imaging.RenderTargetBitmap(
-        [int]$ui.WindowRoot.ActualWidth, [int]$ui.WindowRoot.ActualHeight, 96, 96,
-        [System.Windows.Media.PixelFormats]::Pbgra32)
-    $rtb.Render($ui.WindowRoot)
-    $enc = New-Object System.Windows.Media.Imaging.PngBitmapEncoder
-    $enc.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($rtb))
-    $fs = [IO.File]::Create($CaptureTo)
-    $enc.Save($fs)
-    $fs.Close()
-    $win.Close()
-    return
+    $win.Show(); Pump 700
+    $win.Dispatcher.Invoke([System.Windows.Threading.DispatcherPriority]::ApplicationIdle, [action]{}); Pump 200
+    $bitmap = New-Object System.Windows.Media.Imaging.RenderTargetBitmap([int]$ui.WindowRoot.ActualWidth, [int]$ui.WindowRoot.ActualHeight, 96, 96, [System.Windows.Media.PixelFormats]::Pbgra32)
+    $bitmap.Render($ui.WindowRoot)
+    $encoder = New-Object System.Windows.Media.Imaging.PngBitmapEncoder; $encoder.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($bitmap))
+    $stream = [IO.File]::Create($CaptureTo); $encoder.Save($stream); $stream.Close(); $win.Close(); return
 }
-
 [void]$win.ShowDialog()
