@@ -122,9 +122,9 @@ $names = @(
     'Greeting', 'GreetingSub', 'BtnRefreshHome', 'LastScanText', 'HeroDot', 'HeroTitle', 'HeroSub', 'HeroRegion', 'HeroRoute',
     'CardClaude', 'ShiftClaude', 'ClaudeMarkBig', 'ClaudeMarkChip', 'ClaudeVersion', 'ClaudeDot', 'ClaudeStatus', 'ClaudeHint', 'BtnClaude', 'ClaudeBadge', 'BtnClaudeDoctor',
     'CardCodex', 'ShiftCodex', 'CodexMarkBig', 'CodexMarkChip', 'CodexVersion', 'CodexDot', 'CodexStatus', 'CodexHint', 'BtnCodex', 'CodexBadge', 'BtnCodexDoctor',
-    'EnvMeta', 'EnvTiles', 'BtnDoctor', 'BtnNetwork', 'BtnLogs',
+    'EnvMeta', 'EnvTiles', 'GithubHomeStatus', 'BtnGithubHome', 'BtnDoctor', 'BtnNetwork', 'BtnLogs',
     'NetworkHeroDot', 'NetworkHeroTitle', 'NetworkHeroSub', 'RouteBadge', 'RouteBadgeText', 'NetworkRouteHint', 'BtnRouteTest', 'BtnRouteToggle', 'BtnOpenVeee', 'BtnNetworkRefresh',
-    'NetworkStats', 'DomainCount', 'DomainInput', 'BtnDomainAdd', 'RouteList', 'BtnDomainRemove', 'ProxyPortInput', 'BtnProxySave', 'SystemProxyText', 'RouteTestMeta', 'RouteTestResult',
+    'NetworkStats', 'DomainCount', 'DomainInput', 'BtnDomainAdd', 'RouteList', 'BtnDomainRemove', 'ProxyPortInput', 'BtnProxySave', 'SystemProxyText', 'RouteTestMeta', 'RouteTestResult', 'GithubBadge', 'GithubStatus', 'GithubDetail', 'BtnGithubRestore', 'BtnGithubTest', 'BtnGithubOptimize',
     'DoctorSub', 'DoctorUpdated', 'BtnDoctorPage', 'DoctorClaudeMeta', 'DoctorCodexMeta', 'DoctorClaudeList', 'DoctorCodexList',
     'LockBadge', 'LockBadgeText', 'LockDesc', 'BtnLockInstall', 'BtnLockRemove', 'SysTz', 'SysCulture', 'SysGeo', 'BtnAlign2', 'BtnRestore2', 'TrustedClaude', 'TrustedCodex', 'BtnTrust2', 'ProxyUrl', 'BtnOpenConfig', 'BtnOpenFolder',
     'BtnRefreshLogs', 'BtnOpenLogDir', 'LogList', 'Overlay', 'OverlayIcon', 'OverlayTitle', 'OverlayMessage', 'BtnOverlayCancel', 'BtnOverlayOk', 'Toast', 'ToastDot', 'ToastText'
@@ -326,6 +326,19 @@ function Apply-Network($Status) {
         Set-Text $ui.RouteTestResult ($lines -join "`n")
         $ui.RouteTestResult.Foreground = Br $(if ($test.Ok) { '#548E7C' } else { '#C57B65' })
     }
+    $github = $Status.github
+    if ($github) {
+        Set-Text $ui.GithubBadge $(if ($github.SshOptimized) { '已优化' } else { '可优化' })
+        Set-Text $ui.GithubStatus $(if ($github.SshOptimized) { 'HTTPS / SSH 均走 Veee · SSH 443 通道' } else { 'HTTPS 走 Veee · SSH 仍使用默认通道' })
+        if ($github.LastTest) {
+            $test = $github.LastTest
+            Set-Text $ui.GithubDetail "HTTPS $($test.HttpsMs) ms · SSH $($test.SshMs) ms · $(if ($test.Ok) { '两项均通过' } else { '需要检查' })"
+            $ui.GithubDetail.Foreground = Br $(if ($test.Ok) { '#548E7C' } else { '#C57B65' })
+        } else { Set-Text $ui.GithubDetail '一键优化 Git 全局代理与 SSH，原配置自动备份' }
+        Set-Text $ui.BtnGithubOptimize $(if ($github.SshOptimized) { '重新优化' } else { '一键优化' })
+        Set-Text $ui.GithubHomeStatus $(if ($github.LastTest -and $github.LastTest.Ok) { "已优化 · HTTPS $($github.LastTest.HttpsMs) ms · SSH $($github.LastTest.SshMs) ms" } elseif ($github.SshOptimized) { '已启用 HTTPS / SSH 443 代理通道' } else { 'HTTPS 与 SSH 443 一键优化' })
+        Set-Text $ui.BtnGithubHome $(if ($github.SshOptimized) { '重新优化 GitHub' } else { '一键优化 GitHub' })
+    }
 }
 function Apply-Doctor($Status) {
     foreach ($key in @('claude', 'codex')) {
@@ -366,7 +379,7 @@ $script:Timer = New-Object System.Windows.Threading.DispatcherTimer
 $script:Timer.Interval = [TimeSpan]::FromMilliseconds(220)
 function Set-Busy([bool]$Busy, [string]$Text = '') {
     $script:Busy = $Busy
-    foreach ($button in @($ui.BtnClaude, $ui.BtnCodex, $ui.BtnDoctor, $ui.BtnDoctorPage, $ui.BtnRefreshHome, $ui.BtnAlign2, $ui.BtnRestore2, $ui.BtnTrust2, $ui.BtnLockInstall, $ui.BtnLockRemove, $ui.BtnNetworkRefresh, $ui.BtnRouteToggle, $ui.BtnRouteTest, $ui.BtnDomainAdd, $ui.BtnDomainRemove, $ui.BtnProxySave)) { $button.IsEnabled = -not $Busy }
+    foreach ($button in @($ui.BtnClaude, $ui.BtnCodex, $ui.BtnDoctor, $ui.BtnDoctorPage, $ui.BtnRefreshHome, $ui.BtnAlign2, $ui.BtnRestore2, $ui.BtnTrust2, $ui.BtnLockInstall, $ui.BtnLockRemove, $ui.BtnNetworkRefresh, $ui.BtnRouteToggle, $ui.BtnRouteTest, $ui.BtnDomainAdd, $ui.BtnDomainRemove, $ui.BtnProxySave, $ui.BtnGithubRestore, $ui.BtnGithubTest, $ui.BtnGithubOptimize, $ui.BtnGithubHome)) { $button.IsEnabled = -not $Busy }
     if ($Busy -and $Text) { Set-Text $ui.StatusText $Text }
     if (-not $Busy) { $ui.StatusPulse.Opacity = 0 }
 }
@@ -444,18 +457,30 @@ function Complete-Job {
         if ($code -ne 0 -and -not (Test-Path $job.StatusFile)) { Show-Message '分流测试未完成' "返回代码 $code`n`n$tail" }
         Start-StatusRefresh 600; return
     }
-    $labels = @{ align = '系统对齐'; restore = '恢复系统'; 'lock-install' = '网络锁'; 'lock-remove' = '移除网络锁'; 'trust-region' = '记录可信地区'; 'trust-ip' = '记录可信地区'; 'route-enable' = '智能分流'; 'route-disable' = '关闭分流'; 'route-add' = '添加域名'; 'route-remove' = '移除域名'; 'proxy-save' = '保存代理端口' }
+    if ($job.Kind -eq 'github-test') {
+        if ($job.StatusFile -and (Test-Path $job.StatusFile)) {
+            try {
+                $result = [IO.File]::ReadAllText($job.StatusFile, [Text.Encoding]::UTF8) | ConvertFrom-Json
+                if ($script:Status) { $script:Status.github.LastTest = $result; $script:Status.github.SshOptimized = $true; Apply-Network $script:Status }
+                Show-Toast $(if ($result.Ok) { "GitHub 已优化 · HTTPS $($result.HttpsMs) ms · SSH $($result.SshMs) ms" } else { 'GitHub 测试未完全通过，请查看状态' }) $(if ($result.Ok) { 'ok' } else { 'warn' })
+            } catch { }
+            Remove-Item $job.StatusFile -Force -ErrorAction SilentlyContinue
+        }
+        if ($code -ne 0 -and -not $job.StatusFile) { Show-Message 'GitHub 测试未完成' "返回代码 $code`n`n$tail" }
+        Start-StatusRefresh 600; return
+    }
+    $labels = @{ align = '系统对齐'; restore = '恢复系统'; 'lock-install' = '网络锁'; 'lock-remove' = '移除网络锁'; 'trust-region' = '记录可信地区'; 'trust-ip' = '记录可信地区'; 'route-enable' = '智能分流'; 'route-disable' = '关闭分流'; 'route-add' = '添加域名'; 'route-remove' = '移除域名'; 'proxy-save' = '保存代理端口'; 'github-restore' = '恢复 GitHub 配置' }
     $name = $labels[$job.App]
     if ($code -eq 0) { Show-Toast "$name 已完成" 'ok'; Start-StatusRefresh 600 }
     else { Show-Message "$name 未完成" "返回代码 $code。`n`n最近记录：`n$tail" }
 }
 $script:Timer.Add_Tick({ if ($script:Job) { Complete-Job } }); $script:Timer.Start()
 
-$eventNames = @{ 'launch-ok' = '启动成功'; 'launch-blocked' = '启动被拦截'; 'launch-failed' = '启动失败'; 'launch-abort-region' = '地区变化中止'; 'launch-not-detected' = '未检测到窗口'; doctor = '环境体检'; align = '系统对齐'; restore = '恢复系统'; 'lock-install' = '安装网络锁'; 'lock-remove' = '移除网络锁'; 'trust-region' = '记录可信地区'; 'route-enable' = '启用智能分流'; 'route-disable' = '关闭智能分流'; 'route-add' = '添加直连域名'; 'route-remove' = '移除直连域名'; 'route-test' = '分流自检'; 'proxy-save' = '保存代理端口'; activate = '激活应用'; fatal = '错误' }
-$logKeyNames = @{ app = '应用'; ip = 'IP'; timezone = '时区'; country = '国家'; region = '地区'; domain = '域名'; domains = '域名数'; proxy = '代理'; failures = '失败项'; count = '数量'; version = '版本'; ok = '结果'; error = '错误'; kimi = 'Kimi'; claude = 'Claude' }
+$eventNames = @{ 'launch-ok' = '启动成功'; 'launch-blocked' = '启动被拦截'; 'launch-failed' = '启动失败'; 'launch-abort-region' = '地区变化中止'; 'launch-not-detected' = '未检测到窗口'; doctor = '环境体检'; align = '系统对齐'; restore = '恢复系统'; 'lock-install' = '安装网络锁'; 'lock-remove' = '移除网络锁'; 'trust-region' = '记录可信地区'; 'route-enable' = '启用智能分流'; 'route-disable' = '关闭智能分流'; 'route-add' = '添加直连域名'; 'route-remove' = '移除直连域名'; 'route-test' = '分流自检'; 'proxy-save' = '保存代理端口'; 'github-optimize' = 'GitHub 一键优化'; 'github-test' = 'GitHub 链路测试'; 'github-restore' = '恢复 GitHub 配置'; activate = '激活应用'; fatal = '错误' }
+$logKeyNames = @{ app = '应用'; ip = 'IP'; timezone = '时区'; country = '国家'; region = '地区'; domain = '域名'; domains = '域名数'; proxy = '代理'; failures = '失败项'; count = '数量'; version = '版本'; ok = '结果'; error = '错误'; kimi = 'Kimi'; claude = 'Claude'; httpsMs = 'HTTPS ms'; sshMs = 'SSH ms'; sshRoute = 'SSH 通道' }
 function Format-LogDetail($Entry) {
     $parts = @()
-    foreach ($key in @('app', 'ip', 'country', 'region', 'domain', 'domains', 'proxy', 'failures', 'count', 'version', 'ok', 'kimi', 'claude', 'error')) {
+    foreach ($key in @('app', 'ip', 'country', 'region', 'domain', 'domains', 'proxy', 'failures', 'count', 'version', 'ok', 'kimi', 'claude', 'httpsMs', 'sshMs', 'sshRoute', 'error')) {
         $value = $Entry.$key; if ($null -eq $value -or "$value" -eq '') { continue }
         if ($value -is [array]) { $value = $value -join ' / ' }
         if ($key -eq 'app') { if ($value -eq 'claude') { $value = 'Claude' } elseif ($value -eq 'codex') { $value = 'Codex' } }
@@ -543,6 +568,17 @@ $ui.BtnProxySave.Add_Click({
     $port = 0
     if (-not [int]::TryParse($ui.ProxyPortInput.Text, [ref]$port) -or $port -lt 1 -or $port -gt 65535) { Show-Toast '请输入 1–65535 的有效端口' 'warn'; return }
     Show-Confirm -Title '保存 Veee HTTP 端口' -Message "将使用 http://127.0.0.1:$port，并同步到系统代理、应用启动参数和用户代理环境变量。`n`n请确认它与 Veee 的实际 HTTP 端口一致。" -OkText '保存端口' -OnOk ({ Start-Action proxy-save '正在保存端口…' -ExtraArgs "-ProxyUrl `"http://127.0.0.1:$port`"" }.GetNewClosure())
+})
+function Start-GithubTestAction([string]$Action, [string]$Label) {
+    $file = Join-Path $env:TEMP ('aiguard-github-' + [guid]::NewGuid().ToString('N') + '.json')
+    Start-Action $Action $Label -Kind github-test -StatusFile $file -ExtraArgs "-StatusFile `"$file`""
+}
+$ui.BtnGithubOptimize.Add_Click({ Show-Confirm -Title '一键优化 GitHub' -Message "将 Git 全局 HTTPS 代理设为当前 Veee 地址，SSH 改为 ssh.github.com:443 并通过 Veee。`n`n原 Git 配置值与 SSH config 会备份，可随时恢复。" -OkText '开始优化' -OnOk { Start-GithubTestAction github-optimize '正在优化并实测 GitHub…' } })
+$ui.BtnGithubHome.Add_Click({ $ui.BtnGithubOptimize.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) })
+$ui.BtnGithubTest.Add_Click({ Start-GithubTestAction github-test '正在测试 GitHub HTTPS / SSH…' })
+$ui.BtnGithubRestore.Add_Click({
+    if (-not $script:Status.github.BackupExists) { Show-Toast '还没有可恢复的 GitHub 配置备份' 'warn'; return }
+    Show-Confirm -Title '恢复 GitHub 原配置' -Message '将恢复优化前的 Git 全局配置值与 SSH config。Veee 智能分流本身不受影响。' -OkText '恢复原配置' -OnOk { Start-Action github-restore '正在恢复 GitHub 配置…' }
 })
 $ui.BtnOpenVeee.Add_Click({
     try {

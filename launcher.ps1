@@ -1,7 +1,7 @@
 ﻿#requires -Version 5.1
 [CmdletBinding()]
 param(
-    [ValidateSet('menu', 'launch', 'doctor', 'status', 'align', 'restore', 'lock-install', 'lock-remove', 'trust-ip', 'trust-region', 'route-enable', 'route-disable', 'route-add', 'route-remove', 'route-test', 'proxy-save', 'logs', 'install-shortcuts', 'open-config')]
+    [ValidateSet('menu', 'launch', 'doctor', 'status', 'align', 'restore', 'lock-install', 'lock-remove', 'trust-ip', 'trust-region', 'route-enable', 'route-disable', 'route-add', 'route-remove', 'route-test', 'proxy-save', 'github-optimize', 'github-test', 'github-restore', 'logs', 'install-shortcuts', 'open-config')]
     [string]$Action = 'menu',
 
     [ValidateSet('claude', 'codex')]
@@ -1246,6 +1246,7 @@ function Invoke-Status {
             ok  = [bool]$probe.ProxyOk
         }
         routing     = $routingStatus
+        github      = Get-GithubStatus
         ip          = $probe.Ip
         fraud       = $probe.Fraud
         dns         = $probe.Dns
@@ -1576,6 +1577,8 @@ function Invoke-ProxySave {
         Enable-Routing
     }
     Update-ProxyNotifications
+    $githubBackup = Get-GithubBackup
+    if ($githubBackup -and $githubBackup.active) { [void](Invoke-GithubOptimize) }
     Write-Log 'proxy-save' @{ proxy = $url; reachable = (Test-TcpPort -HostName $uri.Host -Port $uri.Port -TimeoutMs 1200) }
     return 0
 }
@@ -1757,6 +1760,8 @@ function Show-Menu {
 # 入口
 # ---------------------------------------------------------------------------
 
+. (Join-Path $ScriptRoot 'modules\GitHub.ps1')
+
 Initialize-Dirs
 
 try {
@@ -1826,6 +1831,9 @@ try {
         'route-remove' { exit (Invoke-RouteAction 'route-remove') }
         'route-test' { exit (Invoke-RouteTest) }
         'proxy-save' { exit (Invoke-ProxySave) }
+        'github-optimize' { exit (Invoke-GithubOptimize) }
+        'github-test' { exit (Invoke-GithubTest) }
+        'github-restore' { exit (Invoke-GithubRestore) }
         'logs' {
             Invoke-ShowLogs
             if ($PauseOnExit -and -not $NonInteractive) { Read-Host '按 Enter 关闭' }

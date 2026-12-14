@@ -63,6 +63,20 @@ macOS 移植分析见 [`docs/macos.md`](docs/macos.md)。
 
 运行时备份在 `state\routing-backup.json`，测试结果在 `state\route-test.json`。
 
+### GitHub 一键优化
+
+启动台和「智能分流」页都提供 GitHub 优化入口。优化会同时处理 HTTPS 与 SSH，而不是只改一个 Git 代理：
+
+- Git 全局 `http.proxy` / `https.proxy` 固定为当前 Veee HTTP 地址。
+- SSH 使用 `ssh.github.com:443`，通过 Git for Windows 自带的 `connect.exe` 连接 Veee，避免直连 `github.com:22` 的慢速或不稳定链路。
+- 保留现有 SSH 密钥，增加连接超时和保活设置。
+- 启用 Git 协议 v2；`http.lowSpeedLimit=1000` 与 `http.lowSpeedTime=30` 用于避免传输长时间卡死，不是虚标带宽的“加速参数”。
+- 不关闭证书校验，不改 hosts，不使用来源不明的 GitHub 镜像。
+
+「一键优化」完成后会真实执行 HTTPS `git ls-remote` 和 SSH 认证，并显示各自耗时。原 Git 配置值与 `~/.ssh/config` 备份到 `state\github-backup.json`；点「恢复原配置」可还原。修改 Veee 端口时，已经启用的 GitHub 优化会自动同步并重新测试。
+
+GitHub 状态与测试位于 `state\github-test.json`。SSH 返回“successfully authenticated, but GitHub does not provide shell access”是成功，GitHub 本身不提供交互 shell。
+
 ## 三、Claude / Codex 启动策略
 
 点「启动」后会执行实时体检：
@@ -128,6 +142,8 @@ AI-Desktop-Guard\
 │  ├─ ui.xaml               五页界面与样式
 │  └─ aiguard.ico           应用图标
 ├─ launcher.ps1             体检、启动、分流、地区策略与系统设置
+├─ modules\
+│  └─ GitHub.ps1            Git 全局配置、SSH 443 优化、测试与恢复
 ├─ config.json              期望地区、Veee 端口、直连名单、启动参数
 ├─ launcher.cmd             命令行菜单（后备）
 ├─ bin\                     命令行快捷入口（后备）
@@ -137,6 +153,8 @@ AI-Desktop-Guard\
    ├─ state.json            可信国家/州省、最近 IP、应用版本
    ├─ routing-backup.json   分流启用前的绕过设置
    ├─ route-test.json       最近一次真实分流测试
+   ├─ github-backup.json    GitHub 优化前的 Git 与 SSH 配置
+   ├─ github-test.json      最近一次 GitHub HTTPS / SSH 测试
    ├─ system-backup.json    系统设置原始备份
    └─ probe-cache.json      环境探测缓存
 ```
@@ -166,9 +184,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File launcher.ps1 -Action route-e
 powershell -NoProfile -ExecutionPolicy Bypass -File launcher.ps1 -Action route-test
 powershell -NoProfile -ExecutionPolicy Bypass -File launcher.ps1 -Action route-add -Domain example.com
 powershell -NoProfile -ExecutionPolicy Bypass -File launcher.ps1 -Action route-disable
+powershell -NoProfile -ExecutionPolicy Bypass -File launcher.ps1 -Action github-optimize
+powershell -NoProfile -ExecutionPolicy Bypass -File launcher.ps1 -Action github-test
+powershell -NoProfile -ExecutionPolicy Bypass -File launcher.ps1 -Action github-restore
 ```
 
-完整动作：`menu` `launch` `doctor` `status` `align` `restore` `lock-install` `lock-remove` `trust-region` `route-enable` `route-disable` `route-add` `route-remove` `route-test` `proxy-save` `logs` `install-shortcuts` `open-config`。
+完整动作：`menu` `launch` `doctor` `status` `align` `restore` `lock-install` `lock-remove` `trust-region` `route-enable` `route-disable` `route-add` `route-remove` `route-test` `proxy-save` `github-optimize` `github-test` `github-restore` `logs` `install-shortcuts` `open-config`。
 
 ## 八、常见问题
 

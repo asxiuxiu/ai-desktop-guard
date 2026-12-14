@@ -275,6 +275,7 @@
                   <StackPanel><StackPanel Orientation="Horizontal"><Ellipse Width="6" Height="6" Fill="{Binding Dot}" Margin="0,0,6,0"/><TextBlock Text="{Binding Label}" FontSize="10" Foreground="#9791A5"/></StackPanel><TextBlock Text="{Binding Value}" FontSize="12.5" FontWeight="SemiBold" Foreground="#4A4457" Margin="0,6,0,0" TextTrimming="CharacterEllipsis"/><TextBlock Text="{Binding Hint}" FontSize="9.5" Foreground="#AAA4B5" Margin="0,3,0,0" TextTrimming="CharacterEllipsis"/></StackPanel>
                 </Border></DataTemplate></ItemsControl.ItemTemplate>
               </ItemsControl>
+              <Border Grid.Row="5" Style="{StaticResource Card}" Padding="17,12" Margin="0,14,0,0" VerticalAlignment="Top" Background="#FBFAFE"><Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><StackPanel Orientation="Horizontal" VerticalAlignment="Center"><Border Width="35" Height="35" CornerRadius="11" Background="#EDE9FC"><TextBlock Text="&#xE784;" FontFamily="Segoe Fluent Icons" FontSize="14" Foreground="#7C6FF0" HorizontalAlignment="Center" VerticalAlignment="Center"/></Border><StackPanel Margin="11,0,0,0"><TextBlock Text="GitHub 加速" FontSize="12.5" FontWeight="SemiBold" Foreground="#4A4457"/><TextBlock x:Name="GithubHomeStatus" Text="HTTPS 与 SSH 443 一键优化" Style="{StaticResource Caption}" Margin="0,3,0,0"/></StackPanel></StackPanel><Button x:Name="BtnGithubHome" Grid.Column="1" Style="{StaticResource SoftButton}" Content="一键优化 GitHub" Height="35" VerticalAlignment="Center"/></Grid></Border>
               <Grid Grid.Row="6" Margin="0,8,0,0"><StackPanel Orientation="Horizontal"><Button x:Name="BtnDoctor" Style="{StaticResource PrimaryButton}" Content="一键体检"/><Button x:Name="BtnNetwork" Style="{StaticResource SoftButton}" Content="管理智能分流" Margin="9,0,0,0"/></StackPanel><Button x:Name="BtnLogs" Style="{StaticResource LinkButton}" Content="查看运行日志  ›" HorizontalAlignment="Right" VerticalAlignment="Center"/></Grid>
             </Grid>
 
@@ -308,6 +309,12 @@
                       </Border>
                     </StackPanel>
                   </Grid>
+                  <Border Style="{StaticResource Card}" Margin="0,13,0,0" Padding="18,15">
+                    <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                      <StackPanel VerticalAlignment="Center"><StackPanel Orientation="Horizontal"><TextBlock Text="GitHub 加速" Style="{StaticResource H2}"/><Border CornerRadius="7" Background="#F0EDFA" Padding="7,3" Margin="9,0,0,0"><TextBlock x:Name="GithubBadge" Text="待检测" FontSize="9.5" Foreground="#8071D0"/></Border></StackPanel><TextBlock x:Name="GithubStatus" Text="HTTPS 走 Veee，SSH 可切换到 443 代理通道" Style="{StaticResource Sub}" Margin="0,7,0,0"/><TextBlock x:Name="GithubDetail" Text="一键优化 Git 全局代理与 SSH，原配置自动备份" Style="{StaticResource Caption}" Margin="0,5,0,0"/></StackPanel>
+                      <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center"><Button x:Name="BtnGithubRestore" Style="{StaticResource LinkButton}" Content="恢复原配置"/><Button x:Name="BtnGithubTest" Style="{StaticResource BaseButton}" Content="测试" Height="36" Margin="4,0,8,0"/><Button x:Name="BtnGithubOptimize" Style="{StaticResource PrimaryButton}" Content="一键优化" Height="37" Width="102"/></StackPanel>
+                    </Grid>
+                  </Border>
                   <Border CornerRadius="12" Background="#FFF8E9" BorderBrush="#F2E5C8" BorderThickness="1" Padding="13,10" Margin="0,13,0,2"><TextBlock Text="提示：分流依赖应用遵循 Windows 系统代理或 NO_PROXY；强制硬编码其他代理的软件不受此名单控制。若存在 PAC 自动配置，界面会明确提醒。" FontSize="10.5" Foreground="#9A8257" TextWrapping="Wrap" LineHeight="17"/></Border>
                 </StackPanel>
               </ScrollViewer>
