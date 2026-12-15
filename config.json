@@ -94,7 +94,7 @@
                      "requireRegionMatch":  true,
                      "allowRegionMismatch":  false,
                      "clashAutoSelect":  true,
-                     "probeTimeoutSec":  4,
+                     "probeTimeoutSec":  12,
                      "throttleSeconds":  15,
                      "watchIntervalMinutes":  2,
                      "preferTools":  [
@@ -105,5 +105,19 @@
                      "extraCandidates":  [
 
                                          ]
-                 }
+                 },
+    "connectionGuard":  {
+                            "enabled":  true,
+                            "loopDelayMs":  400,
+                            "processPollMs":  600,
+                            "tcpTimeoutMs":  400,
+                            "tcpFailureThreshold":  3,
+                            "probeIntervalMs":  2500,
+                            "probeTimeoutMs":  9000,
+                            "probeConnectTimeoutMs":  6000,
+                            "probeUrl":  "https://www.gstatic.com/generate_204",
+                            "probeFailureThreshold":  3,
+                            "triggerFailover":  true,
+                            "failoverCooldownSec":  15
+                        }
 }

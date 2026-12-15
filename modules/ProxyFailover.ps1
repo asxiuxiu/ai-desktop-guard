@@ -72,7 +72,7 @@ function Get-FailoverSettings {
         RequireRegionMatch     = $true
         AllowRegionMismatch    = $false
         ClashAutoSelect        = $true
-        ProbeTimeoutSec        = 4
+        ProbeTimeoutSec        = 12
         ThrottleSeconds        = 15
         WatchIntervalMinutes   = 2
         PreferTools            = @('Veee', 'Clash Verge')
@@ -562,7 +562,7 @@ function ConvertTo-FailoverArg {
 }
 
 function Invoke-FailoverCurlBatch {
-    param([object[]]$Requests, [int]$TimeoutSec = 4, [int]$ConnectTimeoutSec = 2)
+    param([object[]]$Requests, [int]$TimeoutSec = 12, [int]$ConnectTimeoutSec = 6)
     if (-not $Requests -or $Requests.Count -eq 0) { return @{} }
     if (-not (Test-Path $Curl)) { throw "curl.exe 不存在：$Curl" }
     $pending = New-Object System.Collections.ArrayList

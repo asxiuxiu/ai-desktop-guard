@@ -128,7 +128,7 @@ $names = @(
     'NetworkHeroDot', 'NetworkHeroTitle', 'NetworkHeroSub', 'RouteBadge', 'RouteBadgeText', 'NetworkRouteHint', 'BtnRouteTest', 'BtnRouteToggle', 'BtnOpenVeee', 'BtnNetworkRefresh',
     'NetworkStats', 'DomainCount', 'BtnRouteDirect', 'BtnRouteProxy', 'DomainEditor', 'DomainInput', 'BtnDomainAdd', 'RouteList', 'BtnDomainRemove', 'DomainFooterText', 'ProxyPortInput', 'BtnProxySave', 'SystemProxyText', 'RouteTestMeta', 'RouteTestResult', 'GithubBadge', 'GithubStatus', 'GithubDetail', 'BtnGithubRestore', 'BtnGithubTest', 'BtnGithubOptimize',
     'DoctorSub', 'DoctorUpdated', 'BtnDoctorPage', 'DoctorClaudeMeta', 'DoctorCodexMeta', 'DoctorClaudeList', 'DoctorCodexList',
-    'LockBadge', 'LockBadgeText', 'LockDesc', 'BtnLockInstall', 'BtnLockRemove', 'SysTz', 'SysCulture', 'SysGeo', 'BtnAlign2', 'BtnRestore2', 'TrustedClaude', 'TrustedCodex', 'BtnTrust2', 'ProxyUrl', 'BtnOpenConfig', 'BtnOpenFolder',
+    'LockBadge', 'LockBadgeText', 'LockDesc', 'KillSwitchStatus', 'BtnLockInstall', 'BtnLockRemove', 'SysTz', 'SysCulture', 'SysGeo', 'BtnAlign2', 'BtnRestore2', 'TrustedClaude', 'TrustedCodex', 'BtnTrust2', 'ProxyUrl', 'BtnOpenConfig', 'BtnOpenFolder',
     'BtnRefreshLogs', 'BtnOpenLogDir', 'LogList', 'Overlay', 'OverlayIcon', 'OverlayTitle', 'OverlayMessage', 'BtnOverlayCancel', 'BtnOverlayOk', 'Toast', 'ToastDot', 'ToastText'
 )
 $ui = @{}
@@ -396,6 +396,19 @@ function Apply-Shield($Status) {
     $ui.LockBadge.Background = Br $(if ($rules) { '#E4F4ED' } else { '#F0EDF5' })
     Set-Text $ui.LockDesc $(if ($rules) { 'Claude 与 Codex 只能访问本机回环，直连 DNS、QUIC、遥测与自动更新均被阻断。' } else { '只允许 Claude / Codex 访问本机回环，其余出站全部阻断。' })
     Set-Text $ui.BtnLockInstall $(if ($rules) { '重新应用' } else { '启用网络锁' })
+    $cg = $Status.connectionGuard
+    if ($cg) {
+        if (-not $cg.enabled) { $killText = '断线自动切断：已关闭（config.json → connectionGuard.enabled）' }
+        elseif ($cg.running) {
+            $killText = '断线自动切断：守护中 · 代理断开时立即结束 Claude / Codex'
+            if ([int]$cg.kills -gt 0) { $killText += ("（已切断 {0} 次）" -f [int]$cg.kills) }
+        } else {
+            $killText = '断线自动切断：守护未运行（运行 kill-switch-install 或重启守卫）'
+        }
+    } else {
+        $killText = '断线自动切断：状态未知'
+    }
+    Set-Text $ui.KillSwitchStatus $killText
     $tzOk = $Status.system.timezone -eq $Status.system.expectedTimezone
     Set-Text $ui.SysTz "$($Status.system.timezone) · $(if ($tzOk) { '已对齐' } else { '未对齐' })"
     $cultureOk = $Status.system.culture -eq $Status.system.expectedCulture
@@ -554,7 +567,7 @@ function Complete-Job {
 }
 $script:Timer.Add_Tick({ if ($script:Job) { Complete-Job } }); $script:Timer.Start()
 
-$eventNames = @{ 'launch-ok' = '启动成功'; 'launch-blocked' = '启动被拦截'; 'launch-failed' = '启动失败'; 'launch-abort-region' = '地区变化中止'; 'launch-not-detected' = '未检测到窗口'; doctor = '环境体检'; align = '系统对齐'; restore = '恢复系统'; 'lock-install' = '安装网络锁'; 'lock-remove' = '移除网络锁'; 'trust-region' = '记录可信地区'; 'route-enable' = '启用智能分流'; 'route-disable' = '关闭智能分流'; 'route-add' = '添加直连域名'; 'route-remove' = '移除直连域名'; 'route-test' = '分流自检'; 'proxy-save' = '保存代理端口'; 'proxy-failover-switch' = '代理自动切换'; 'proxy-failover-recover' = '代理恢复'; 'proxy-failover-direct' = '直连兜底'; 'proxy-failover-repair' = '分流修复'; 'proxy-failover-restore' = '恢复代理配置'; 'proxy-failover-warn' = '代理容错提醒'; 'proxy-failover-error' = '代理容错错误'; 'proxy-watch-install' = '安装自动巡检'; 'proxy-watch-remove' = '移除自动巡检'; 'github-optimize' = 'GitHub 一键优化'; 'github-test' = 'GitHub 链路测试'; 'github-restore' = '恢复 GitHub 配置'; activate = '激活应用'; fatal = '错误' }
+$eventNames = @{ 'launch-ok' = '启动成功'; 'launch-blocked' = '启动被拦截'; 'launch-failed' = '启动失败'; 'launch-abort-region' = '地区变化中止'; 'launch-not-detected' = '未检测到窗口'; doctor = '环境体检'; align = '系统对齐'; restore = '恢复系统'; 'lock-install' = '安装网络锁'; 'lock-remove' = '移除网络锁'; 'trust-region' = '记录可信地区'; 'route-enable' = '启用智能分流'; 'route-disable' = '关闭智能分流'; 'route-add' = '添加直连域名'; 'route-remove' = '移除直连域名'; 'route-test' = '分流自检'; 'proxy-save' = '保存代理端口'; 'proxy-failover-switch' = '代理自动切换'; 'proxy-failover-recover' = '代理恢复'; 'proxy-failover-direct' = '直连兜底'; 'proxy-failover-repair' = '分流修复'; 'proxy-failover-restore' = '恢复代理配置'; 'proxy-failover-warn' = '代理容错提醒'; 'proxy-failover-error' = '代理容错错误'; 'proxy-watch-install' = '安装自动巡检'; 'proxy-watch-remove' = '移除自动巡检'; 'kill-switch-start' = '启动断线守护'; 'kill-switch-stop' = '停止断线守护'; 'kill-switch-kill' = '断线切断应用'; 'kill-switch-failover' = '断线触发切换'; 'kill-switch-install' = '安装断线守护'; 'kill-switch-remove' = '移除断线守护'; 'github-optimize' = 'GitHub 一键优化'; 'github-test' = 'GitHub 链路测试'; 'github-restore' = '恢复 GitHub 配置'; activate = '激活应用'; fatal = '错误' }
 $logKeyNames = @{ app = '应用'; ip = 'IP'; timezone = '时区'; country = '国家'; region = '地区'; domain = '域名'; domains = '域名数'; proxy = '代理'; from = '原代理'; to = '新代理'; tool = '工具'; mode = '模式'; reason = '原因'; message = '信息'; failures = '失败项'; count = '数量'; version = '版本'; ok = '结果'; error = '错误'; kimi = 'Kimi'; claude = 'Claude'; httpsMs = 'HTTPS ms'; sshMs = 'SSH ms'; sshRoute = 'SSH 通道' }
 function Format-LogDetail($Entry) {
     $parts = @()

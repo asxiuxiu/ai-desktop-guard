@@ -101,6 +101,23 @@ powershell -NoProfile -ExecutionPolicy Bypass -File launcher.ps1 -Action proxy-w
 powershell -NoProfile -ExecutionPolicy Bypass -File launcher.ps1 -Action proxy-watch-remove              # 移除自动巡检任务
 ```
 
+### 断线自动切断（默认开启，防回落直连）
+
+后台守护 `modules\ConnectionGuard.ps1` 会持续监控正在运行的 Claude / Codex 桌面端实际使用的代理：优先解析进程启动参数里的 `--proxy-server=http://127.0.0.1:<端口>`，否则使用当前自动容错选中的系统代理。
+
+- **端口/进程消失**：每 0.6 秒检查 TCP 端口，连续 3 次失败（约 1.5 秒）立即结束对应桌面端进程树。
+- **隧道存活探测**：每 2.5 秒经代理请求 `https://www.gstatic.com/generate_204`（连接超时 6 秒、总超时 9 秒，避免慢节点误判），连续 3 次失败才切断；当前自动容错进入「直连兜底」时直接判定为不可保护并切断。
+- 只结束 Claude / Codex 桌面端（`WindowsApps\Claude_*pp\Claude.exe`、`WindowsApps\OpenAI.Codex_*pp\ChatGPT.exe` 及其后端 `codex.exe`），不会误伤 VS Code 扩展里的 `codex` 进程；切断后会在必要时触发代理切换，但不会自动重启应用。
+- 登录自启：写入当前用户 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `AI-Desktop-Guard-KillSwitch`（经 `bin\start-watchdog.vbs` 隐藏启动），不需要管理员权限。状态文件 `state\connection-guard.json` 记录心跳、监控端点、累计切断次数；守卫「防护设置」页会显示守护状态。
+- 配置段 `connectionGuard` 可调整 `enabled`、`tcpFailureThreshold`、`probeTimeoutMs`、`probeConnectTimeoutMs`、`probeFailureThreshold` 等。
+- 无管理员权限时采用进程切断；若需要内核级出站阻断，仍可在「防护设置」安装可选网络锁（防火墙规则，需要管理员）做双层保护。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File launcher.ps1 -Action kill-switch-status           # 查看守护状态与监控的代理
+powershell -NoProfile -ExecutionPolicy Bypass -File launcher.ps1 -Action kill-switch-install          # 安装登录自启并立即启动守护
+powershell -NoProfile -ExecutionPolicy Bypass -File launcher.ps1 -Action kill-switch-remove           # 停止守护并移除登录自启
+```
+
 ## 四、Claude / Codex 启动策略
 
 点「启动」后会执行实时体检：
@@ -169,13 +186,14 @@ AI-Desktop-Guard\
 ├─ modules\
 │  ├─ GitHub.ps1            Git 全局配置、SSH 443 优化、测试与恢复
 │  ├─ ProxyFailover.ps1     通用代理发现、实测、Clash 切节点与直连兜底
+│  ├─ ConnectionGuard.ps1   断线守护：监控代理并在断线时切断桌面应用
 │  └─ PacServer.ps1         仅监听本机回环的 PAC 规则服务
 ├─ rules\                   国内、海外与后缀精选规则及来源说明
 ├─ tests\
 │  └─ run-tests.ps1         零依赖自动化自测，不修改系统与网络
 ├─ config.json              期望地区、代理端口、直连名单、容错策略、启动参数
 ├─ launcher.cmd             命令行菜单（后备）
-├─ bin\                     命令行快捷入口（后备）
+├─ bin\                     命令行快捷入口与 start-watchdog.vbs（后备）
 ├─ docs\macos.md            macOS 移植说明
 ├─ logs\guard.jsonl         审计日志，运行时生成，不提交
 └─ state\                   每台机器独立状态，不提交
@@ -188,6 +206,7 @@ AI-Desktop-Guard\
    ├─ github-test.json      最近一次 GitHub HTTPS / SSH 测试
    ├─ proxy-failover.json   自动容错状态与候选实测结果
    ├─ proxy-failover-backup.json 首次接管前的代理配置备份
+   ├─ connection-guard.json 断线守护心跳、监控代理与切断记录
    ├─ system-backup.json    系统设置原始备份
    └─ probe-cache.json      环境探测缓存
 ```
@@ -222,7 +241,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File launcher.ps1 -Action github-
 powershell -NoProfile -ExecutionPolicy Bypass -File launcher.ps1 -Action github-restore
 ```
 
-完整动作：`menu` `launch` `doctor` `status` `align` `restore` `lock-install` `lock-remove` `trust-region` `route-enable` `route-disable` `route-add` `route-remove` `route-test` `proxy-save` `proxy-ensure` `proxy-status` `proxy-restore` `proxy-watch-install` `proxy-watch-remove` `github-optimize` `github-test` `github-restore` `logs` `install-shortcuts` `open-config`。
+完整动作：`menu` `launch` `doctor` `status` `align` `restore` `lock-install` `lock-remove` `trust-region` `route-enable` `route-disable` `route-add` `route-remove` `route-test` `proxy-save` `proxy-ensure` `proxy-status` `proxy-restore` `proxy-watch-install` `proxy-watch-remove` `watchdog` `kill-switch-install` `kill-switch-remove` `kill-switch-status` `github-optimize` `github-test` `github-restore` `logs` `install-shortcuts` `open-config`。
 
 ## 九、自动化测试
 

@@ -1,7 +1,7 @@
 ﻿#requires -Version 5.1
 [CmdletBinding()]
 param(
-    [ValidateSet('menu', 'launch', 'doctor', 'status', 'align', 'restore', 'lock-install', 'lock-remove', 'trust-ip', 'trust-region', 'route-enable', 'route-disable', 'route-add', 'route-remove', 'route-test', 'proxy-save', 'proxy-ensure', 'proxy-status', 'proxy-restore', 'proxy-watch-install', 'proxy-watch-remove', 'github-optimize', 'github-test', 'github-restore', 'logs', 'install-shortcuts', 'open-config')]
+    [ValidateSet('menu', 'launch', 'doctor', 'status', 'align', 'restore', 'lock-install', 'lock-remove', 'trust-ip', 'trust-region', 'route-enable', 'route-disable', 'route-add', 'route-remove', 'route-test', 'proxy-save', 'proxy-ensure', 'proxy-status', 'proxy-restore', 'proxy-watch-install', 'proxy-watch-remove', 'watchdog', 'kill-switch-install', 'kill-switch-remove', 'kill-switch-status', 'github-optimize', 'github-test', 'github-restore', 'logs', 'install-shortcuts', 'open-config')]
     [string]$Action = 'menu',
 
     [ValidateSet('claude', 'codex')]
@@ -1693,6 +1693,7 @@ function Invoke-Status {
         }
         routing     = $routingStatus
         failover    = Get-ProxyFailoverStatus
+        connectionGuard = Get-ConnectionGuardStatus
         github      = Get-GithubStatus
         ip          = $probe.Ip
         fraud       = $probe.Fraud
@@ -2215,6 +2216,7 @@ function Show-Menu {
 # ---------------------------------------------------------------------------
 
 . (Join-Path $ScriptRoot 'modules\ProxyFailover.ps1')
+. (Join-Path $ScriptRoot 'modules\ConnectionGuard.ps1')
 
 if ($MyInvocation.InvocationName -eq '.') { return }
 
@@ -2297,6 +2299,10 @@ try {
         }
         'proxy-watch-install' { exit (Invoke-ProxyWatchInstall) }
         'proxy-watch-remove' { exit (Invoke-ProxyWatchRemove) }
+        'watchdog' { exit (Invoke-ConnectionGuard) }
+        'kill-switch-install' { exit (Invoke-KillSwitchInstall) }
+        'kill-switch-remove' { exit (Invoke-KillSwitchRemove) }
+        'kill-switch-status' { exit (Invoke-KillSwitchStatusAction) }
         'github-optimize' { exit (Invoke-GithubOptimize) }
         'github-test' { exit (Invoke-GithubTest) }
         'github-restore' { exit (Invoke-GithubRestore) }

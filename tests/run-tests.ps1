@@ -95,7 +95,7 @@ try {
     Test-Case '配置可解析且必要字段完整' {
         Assert-True ($null -ne $script:Config) '配置为空'
         Assert-Equal $script:Config.expected.country 'US'
-        Assert-Equal $script:Config.proxy.url 'http://127.0.0.1:15236'
+        Assert-True ($script:Config.proxy.url -match '^http://127\.0\.0\.1:\d+$') "代理地址格式不正确：$($script:Config.proxy.url)"
         Assert-True ([int]$script:Config.routing.pacPort -gt 0) 'pacPort 无效'
         Assert-True (@($script:Config.launch.extraSwitches).Count -gt 0) '缺少启动参数'
     }
@@ -188,7 +188,7 @@ try {
     Test-Case 'Build-LaunchArguments 注入代理与绕过参数' {
         if (Test-Path $RoutingBackupPath) { Remove-Item $RoutingBackupPath -Force }
         $args = Build-LaunchArguments
-        Assert-True ($args -like '*--proxy-server=http://127.0.0.1:15236*') '缺少代理服务器参数'
+        Assert-True ($args.Contains('--proxy-server=' + [string]$script:Config.proxy.url)) '缺少代理服务器参数'
         $bypassMatch = [regex]::Match($args, '--proxy-bypass-list="([^"]*)"')
         Assert-True $bypassMatch.Success '缺少绕过列表参数'
         $bypassItems = @($bypassMatch.Groups[1].Value -split ';')
@@ -217,7 +217,8 @@ try {
         $content = [IO.File]::ReadAllText($pacPath, [Text.Encoding]::UTF8)
         Assert-True ($content.Contains('function FindProxyForURL')) 'PAC 缺少 FindProxyForURL'
         Assert-True ($content.Contains('Object.create(null)')) 'PAC 未使用无原型哈希表'
-        Assert-True ($content.Contains('PROXY 127.0.0.1:15236')) 'PAC 代理地址不正确'
+        $proxyUri = [Uri]$script:Config.proxy.url
+        Assert-True ($content.Contains(('PROXY {0}:{1}' -f $proxyUri.Host, $proxyUri.Port))) 'PAC 代理地址不正确'
         Assert-True ($content.Contains('"kimi.com"')) 'PAC 缺少核心直连域名'
         Assert-True ($content.Contains('"github.com"')) 'PAC 缺少海外代理域名'
     }
@@ -493,6 +494,53 @@ secret: set-your-secret
     }
 
     Write-Host ''
+    Write-Host '== 断线自动切断 ==' -ForegroundColor Cyan
+
+    Test-Case '配置包含断线守护默认项' {
+        Assert-True ($null -ne $script:Config.connectionGuard) '缺少 connectionGuard 配置'
+        Assert-True ([bool]$script:Config.connectionGuard.enabled) '断线守护未启用'
+        Assert-True ([int]$script:Config.connectionGuard.tcpFailureThreshold -ge 2) 'TCP 失败阈值过松'
+        Assert-True ([int]$script:Config.connectionGuard.probeIntervalMs -ge 500) '真实探测间隔过短'
+        $settings = Get-ConnectionGuardSettings
+        Assert-True ([bool]$settings.Enabled) 'Get-ConnectionGuardSettings 未读取启用状态'
+        Assert-True ([int]$settings.TcpTimeoutMs -gt 0) '缺少 TCP 超时设置'
+        Assert-True ([int]$settings.ProbeConnectTimeoutMs -ge 5000) 'HTTPS 探测连接超时过短，慢代理会被误判'
+    }
+
+    Test-Case '从桌面应用启动参数解析 proxy-server' {
+        Assert-Equal (Get-ProxyServerFromCommandLine '"C:\app\ChatGPT.exe" --proxy-server=http://127.0.0.1:15236 --proxy-bypass-list="x;y"') 'http://127.0.0.1:15236'
+        Assert-Equal (Get-ProxyServerFromCommandLine '--proxy-server="http://127.0.0.1:7897" --lang=en') 'http://127.0.0.1:7897'
+        Assert-Equal (Get-ProxyServerFromCommandLine '--proxy-server=''http://127.0.0.1:7899''') 'http://127.0.0.1:7899'
+        Assert-Equal (Get-ProxyServerFromCommandLine '--type=renderer --lang=en') ''
+        Assert-Equal (Get-ProxyServerFromCommandLine '') ''
+    }
+
+    Test-Case '受保护应用代理决策：显式代理、系统代理与直连兜底' {
+        $explicit = Resolve-ProtectedAppProxy -StateMode 'proxy' -ActiveUrl 'http://127.0.0.1:7897' -CommandLines @('ChatGPT.exe --proxy-server=http://127.0.0.1:15236')
+        Assert-True $explicit.Protected '显式代理应用应受保护'
+        Assert-Equal $explicit.ProxyUrl 'http://127.0.0.1:15236'
+        Assert-Equal $explicit.Reason 'explicit'
+
+        $system = Resolve-ProtectedAppProxy -StateMode 'proxy' -ActiveUrl 'http://127.0.0.1:7897' -CommandLines @('ChatGPT.exe --type=renderer')
+        Assert-True $system.Protected '无显式代理时由系统代理保护'
+        Assert-Equal $system.ProxyUrl 'http://127.0.0.1:7897'
+        Assert-Equal $system.Reason 'system'
+
+        $direct = Resolve-ProtectedAppProxy -StateMode 'direct' -ActiveUrl '' -CommandLines @('ChatGPT.exe --proxy-server=http://127.0.0.1:15236')
+        Assert-True (-not $direct.Protected) '直连兜底状态下应切断桌面应用'
+        Assert-Equal $direct.Reason 'direct-mode'
+
+        $none = Resolve-ProtectedAppProxy -StateMode 'proxy' -ActiveUrl '' -CommandLines @('Claude.exe')
+        Assert-True (-not $none.Protected) '没有任何代理时不应让应用运行'
+        Assert-Equal $none.Reason 'no-active-proxy'
+    }
+
+    Test-Case '快速 TCP 探测能区分不可用端口' {
+        Assert-True (-not (Test-ProxyTcpFast -Url 'http://127.0.0.1:1' -TimeoutMs 200)) '1 端口不应可达'
+        Assert-True (-not (Test-ProxyTcpFast -Url 'not-a-url' -TimeoutMs 200)) '非法地址应返回 false'
+    }
+
+    Write-Host ''
     Write-Host '== 脚本与界面静态检查 ==' -ForegroundColor Cyan
 
     Test-Case '所有 PowerShell 脚本语法解析通过' {
@@ -506,7 +554,7 @@ secret: set-your-secret
     }
 
     Test-Case '需要中文的脚本保留 UTF-8 BOM' {
-        foreach ($relative in @('launcher.ps1', 'app\GuardApp.ps1', 'modules\GitHub.ps1', 'modules\ProxyFailover.ps1', 'tests\run-tests.ps1')) {
+        foreach ($relative in @('launcher.ps1', 'app\GuardApp.ps1', 'modules\GitHub.ps1', 'modules\ProxyFailover.ps1', 'modules\ConnectionGuard.ps1', 'tests\run-tests.ps1')) {
             $path = Join-Path $Root $relative
             $bytes = [IO.File]::ReadAllBytes($path)
             $bom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
@@ -557,7 +605,9 @@ secret: set-your-secret
         Assert-True ($launcherText.Contains('--ssl-no-revoke')) 'curl 未禁用吊销检查以兼容系统证书状态'
         Assert-True ($launcherText.Contains('Get-TimestampAgeSeconds')) 'launcher 缺少缓存年龄判断'
         Assert-True ($launcherText.Contains('Invoke-ProxyFailover')) 'launcher 缺少代理自动容错'
+        Assert-True ($launcherText.Contains('Invoke-ConnectionGuard')) 'launcher 缺少断线自动切断'
         Assert-True ($appText.Contains('-EnsureProxy')) 'GuardApp 状态刷新未触发代理容错'
+        Assert-True ($appText.Contains('KillSwitchStatus')) 'GuardApp 未展示断线自动切断状态'
     }
 
     Test-Case 'WPF 能正常加载 ui.xaml' {
