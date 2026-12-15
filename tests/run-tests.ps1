@@ -610,6 +610,38 @@ secret: set-your-secret
         Assert-True ($appText.Contains('KillSwitchStatus')) 'GuardApp 未展示断线自动切断状态'
     }
 
+    Test-Case '最小化收起到系统托盘，不常驻任务栏' {
+        $appText = [IO.File]::ReadAllText($AppPath, [Text.Encoding]::UTF8)
+        foreach ($token in @('System.Windows.Forms.NotifyIcon', 'System.Windows.Forms.ContextMenuStrip', 'Hide-To-Tray', 'Show-GuardWindow', 'GuardWindowNative', 'Add_StateChanged', 'Add_Closed', 'Add_MouseClick', '$ui.BtnMin.Add_Click({ Hide-To-Tray })')) {
+            Assert-True ($appText.Contains($token)) "GuardApp 缺少托盘逻辑：$token"
+        }
+        Assert-True ($appText.Contains('ShowBalloonTip')) 'GuardApp 最小化到托盘时未提示用户'
+    }
+
+    Test-Case '关闭按钮先确认：默认最小化到托盘，也可退出程序' {
+        $appText = [IO.File]::ReadAllText($AppPath, [Text.Encoding]::UTF8)
+        foreach ($token in @('Show-CloseConfirm', 'CancelText', 'OnCancel', '$win.Add_Closing', '最小化到托盘', '退出程序', 'Close-GuardWindow')) {
+            Assert-True ($appText.Contains($token)) "GuardApp 缺少关闭确认逻辑：$token"
+        }
+        Assert-True ($appText.Contains('-OnOk { Hide-To-Tray }')) '关闭确认的默认操作应为最小化到托盘'
+    }
+
+    Test-Case '弹窗按钮随文案自适应宽度，避免文字超框' {
+        $xamlText = [IO.File]::ReadAllText($XamlPath, [Text.Encoding]::UTF8)
+        Assert-True ($xamlText -match '<Button x:Name="BtnOverlayOk"[^>]*MinWidth="108"') 'BtnOverlayOk 应使用 MinWidth 自适应宽度'
+        Assert-True ($xamlText -match '<Button x:Name="BtnOverlayCancel"[^>]*MinWidth="92"') 'BtnOverlayCancel 应使用 MinWidth 自适应宽度'
+        Assert-True ($xamlText -notmatch '<Button x:Name="BtnOverlayOk"[^>]*Width="108"') 'BtnOverlayOk 不应再固定 Width'
+        Assert-True ($xamlText -notmatch '<Button x:Name="BtnOverlayCancel"[^>]*Width="92"') 'BtnOverlayCancel 不应再固定 Width'
+        Assert-True ($xamlText -match '<Border Width="480"') '弹窗容器宽度应放宽到 480'
+    }
+
+    Test-Case '单实例运行：重复启动只唤回已运行窗口' {
+        $appText = [IO.File]::ReadAllText($AppPath, [Text.Encoding]::UTF8)
+        foreach ($token in @('Local\AI-Desktop-Guard-GuardApp', 'Local\AI-Desktop-Guard-GuardApp-Show', 'WaitOne(0)', 'AbandonedMutexException', 'OpenExisting', 'EventWaitHandle', 'single-instance: existing window signaled', 'single-instance: wake existing window', 'exit 0')) {
+            Assert-True ($appText.Contains($token)) "GuardApp 缺少单实例逻辑：$token"
+        }
+    }
+
     Test-Case 'WPF 能正常加载 ui.xaml' {
         Add-Type -AssemblyName PresentationFramework
         Add-Type -AssemblyName PresentationCore

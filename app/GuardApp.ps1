@@ -15,10 +15,39 @@ function Trace([string]$Message) {
     } catch { }
 }
 
+if (-not $CaptureTo) {
+    $script:InstanceMutex = New-Object System.Threading.Mutex($false, 'Local\AI-Desktop-Guard-GuardApp')
+    $acquired = $false
+    try { $acquired = $script:InstanceMutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $acquired = $true }
+    if (-not $acquired) {
+        for ($i = 0; $i -lt 10; $i++) {
+            try {
+                $showEvent = [System.Threading.EventWaitHandle]::OpenExisting('Local\AI-Desktop-Guard-GuardApp-Show')
+                [void]$showEvent.Set()
+                $showEvent.Dispose()
+                break
+            } catch { Start-Sleep -Milliseconds 100 }
+        }
+        Trace 'single-instance: existing window signaled'
+        exit 0
+    }
+}
+
 Add-Type -AssemblyName PresentationFramework
 Add-Type -AssemblyName PresentationCore
 Add-Type -AssemblyName WindowsBase
 Add-Type -AssemblyName System.Xaml
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+if (-not ('GuardWindowNative' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class GuardWindowNative {
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+}
+'@
+}
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
 
 $AppDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -32,6 +61,8 @@ $XamlPath = Join-Path $AppDir 'ui.xaml'
 $script:Status = $null
 $script:Job = $null
 $script:OverlayOk = $null
+$script:OverlayCancel = $null
+$script:Exiting = $false
 $script:ToastTimer = $null
 $script:PageTransforms = @{}
 $script:Busy = $false
@@ -149,27 +180,124 @@ try {
     if ($win.Height -gt $area.Height * 0.94) { $win.Height = [math]::Round($area.Height * 0.94) }
 } catch { }
 $ui.TitleBar.Add_MouseLeftButtonDown({ try { $win.DragMove() } catch { } })
-$ui.BtnMin.Add_Click({ $win.WindowState = 'Minimized' })
-$ui.BtnClose.Add_Click({
+
+$script:Tray = $null
+$script:TrayMenu = $null
+$script:TrayHintShown = $false
+$script:ShowEvent = $null
+$script:ShowListener = $null
+function Show-GuardWindow {
+    Trace 'show-guard-window'
+    try {
+        if ($win.WindowState -eq 'Minimized') { $win.WindowState = 'Normal' }
+        if (-not $win.IsVisible) { $win.Show() }
+        $interop = New-Object System.Windows.Interop.WindowInteropHelper($win)
+        if ($interop.Handle -ne [IntPtr]::Zero) { [void][GuardWindowNative]::ShowWindow($interop.Handle, 9) }
+    } catch { Trace ('show-guard-window failed: ' + $_.Exception.Message) }
+    $win.Activate()
+    try { $win.Topmost = $true; $win.Topmost = $false; [void]$win.Focus() } catch { }
+}
+function Hide-To-Tray {
+    Trace 'hide-to-tray'
+    if (-not $script:Tray) { $win.WindowState = 'Minimized'; return }
+    $wasMinimized = ($win.WindowState -eq 'Minimized')
+    $win.Hide()
+    if ($wasMinimized) { $win.WindowState = 'Normal' }
+    if (-not $script:TrayHintShown) {
+        $script:TrayHintShown = $true
+        try { $script:Tray.ShowBalloonTip(2200, 'AI 环境守卫', '已最小化到右下角通知区域，单击托盘图标重新打开。', [System.Windows.Forms.ToolTipIcon]::None) } catch { }
+    }
+}
+if (-not $CaptureTo) {
+    try {
+        $tray = New-Object System.Windows.Forms.NotifyIcon
+        if (Test-Path $IconPath) { $tray.Icon = New-Object System.Drawing.Icon -ArgumentList $IconPath } else { $tray.Icon = [System.Drawing.SystemIcons]::Application }
+        $tray.Text = 'AI 环境守卫'
+        $trayMenu = New-Object System.Windows.Forms.ContextMenuStrip
+        $itemOpen = New-Object System.Windows.Forms.ToolStripMenuItem
+        $itemOpen.Text = '打开 AI 环境守卫'
+        $itemOpen.Add_Click({ Show-GuardWindow })
+        $itemSeparator = New-Object System.Windows.Forms.ToolStripSeparator
+        $itemExit = New-Object System.Windows.Forms.ToolStripMenuItem
+        $itemExit.Text = '退出'
+        $itemExit.Add_Click({
+            $script:Exiting = $true
+            try { $script:Tray.Visible = $false; $script:Tray.Dispose() } catch { }
+            $script:Tray = $null
+            $win.Close()
+        })
+        [void]$trayMenu.Items.Add($itemOpen)
+        [void]$trayMenu.Items.Add($itemSeparator)
+        [void]$trayMenu.Items.Add($itemExit)
+        $tray.ContextMenuStrip = $trayMenu
+        $tray.Add_MouseClick({
+            param($sender, $e)
+            if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) { Show-GuardWindow }
+        })
+        $tray.Visible = $true
+        $script:Tray = $tray
+        $script:TrayMenu = $trayMenu
+    } catch { Trace ('tray init failed: ' + $_.Exception.ToString()) }
+}
+if (-not $CaptureTo) {
+    try {
+        $script:ShowEvent = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::AutoReset, 'Local\AI-Desktop-Guard-GuardApp-Show')
+        $showListener = New-Object System.Windows.Threading.DispatcherTimer
+        $showListener.Interval = [TimeSpan]::FromMilliseconds(400)
+        $showListener.Add_Tick({
+            try {
+                if ($script:ShowEvent -and $script:ShowEvent.WaitOne(0)) {
+                    Trace 'single-instance: wake existing window'
+                    Show-GuardWindow
+                }
+            } catch { }
+        })
+        $showListener.Start()
+        $script:ShowListener = $showListener
+    } catch { Trace ('show listener init failed: ' + $_.Exception.Message) }
+}
+$win.Add_StateChanged({
+    Trace ('state-changed ' + $win.WindowState)
+    if ($win.WindowState -eq 'Minimized' -and $script:Tray) { Hide-To-Tray }
+})
+$win.Add_Closed({
+    Trace 'window-closed'
+    try { if ($script:ShowListener) { $script:ShowListener.Stop() } } catch { }
+    try { if ($script:ShowEvent) { $script:ShowEvent.Dispose() } } catch { }
+    $script:ShowListener = $null; $script:ShowEvent = $null
+    try { if ($script:Tray) { $script:Tray.Visible = $false; $script:Tray.Dispose() } } catch { }
+    try { if ($script:TrayMenu) { $script:TrayMenu.Dispose() } } catch { }
+    $script:Tray = $null; $script:TrayMenu = $null
+    if (-not $CaptureTo) { try { $win.Dispatcher.BeginInvokeShutdown([System.Windows.Threading.DispatcherPriority]::Background) } catch { } }
+})
+function Close-GuardWindow {
+    $script:Exiting = $true
     $fade = New-Object System.Windows.Media.Animation.DoubleAnimation
     $fade.To = 0; $fade.Duration = [System.Windows.Duration][TimeSpan]::FromMilliseconds(120)
     $win.BeginAnimation([System.Windows.Window]::OpacityProperty, $fade)
     $timer = New-Object System.Windows.Threading.DispatcherTimer; $timer.Interval = [TimeSpan]::FromMilliseconds(130)
     $timer.Add_Tick({ $timer.Stop(); $win.Close() }); $timer.Start()
-})
+}
+function Show-CloseConfirm {
+    if ($ui.Overlay.Visibility -eq 'Visible') { return }
+    Show-Confirm -Title '关闭 AI 环境守卫' -Message "默认最小化到右下角托盘，窗口会从任务栏收起。`n后台刷新、代理容错和断线守护继续运行。`n`n只有选择「退出程序」才会真正关闭界面。" -OkText '最小化到托盘' -OnOk { Hide-To-Tray } -CancelText '退出程序' -OnCancel { Close-GuardWindow }
+}
+$win.Add_Closing({ param($s, $e) if (-not $script:Exiting -and -not $CaptureTo) { $e.Cancel = $true; Show-CloseConfirm } })
+$ui.BtnMin.Add_Click({ Hide-To-Tray })
+$ui.BtnClose.Add_Click({ $win.Close() })
 function Add-CardHover($Card, $Shift, [string]$Border) {
     $Card.Add_MouseEnter({
         $anim = New-Object System.Windows.Media.Animation.DoubleAnimation
         $anim.To = -3; $anim.Duration = [System.Windows.Duration][TimeSpan]::FromMilliseconds(150)
         $Shift.BeginAnimation([System.Windows.Media.TranslateTransform]::YProperty, $anim)
         $Card.BorderBrush = Br $Border
-    })
+    }.GetNewClosure())
     $Card.Add_MouseLeave({
         $anim = New-Object System.Windows.Media.Animation.DoubleAnimation
         $anim.To = 0; $anim.Duration = [System.Windows.Duration][TimeSpan]::FromMilliseconds(180)
         $Shift.BeginAnimation([System.Windows.Media.TranslateTransform]::YProperty, $anim)
         $Card.BorderBrush = Br $Border
-    })
+    }.GetNewClosure())
 }
 Add-CardHover $ui.CardClaude $ui.ShiftClaude '#E8C8BA'
 Add-CardHover $ui.CardCodex $ui.ShiftCodex '#B9DCD0'
@@ -187,19 +315,20 @@ function Show-Toast([string]$Text, [string]$Kind = 'ok') {
     $script:ToastTimer.Interval = [TimeSpan]::FromSeconds(3.2)
     $script:ToastTimer.Add_Tick({ Hide-Toast }); $script:ToastTimer.Start()
 }
-function Hide-Overlay { $ui.Overlay.Visibility = 'Collapsed'; $script:OverlayOk = $null }
+function Hide-Overlay { $ui.Overlay.Visibility = 'Collapsed'; $script:OverlayOk = $null; $script:OverlayCancel = $null }
 function Show-Message([string]$Title, [string]$Message, [string]$OkText = '知道了') {
     $ui.OverlayIcon.Text = [char]0xE946
     Set-Text $ui.OverlayTitle $Title; Set-Text $ui.OverlayMessage $Message; Set-Text $ui.BtnOverlayOk $OkText
-    $ui.BtnOverlayCancel.Visibility = 'Collapsed'; $script:OverlayOk = $null; $ui.Overlay.Visibility = 'Visible'; Fade-In $ui.Overlay 130
+    $ui.BtnOverlayCancel.Visibility = 'Collapsed'; $script:OverlayOk = $null; $script:OverlayCancel = $null; $ui.Overlay.Visibility = 'Visible'; Fade-In $ui.Overlay 130
 }
 function Show-Confirm {
-    param([string]$Title, [string]$Message, [string]$OkText = '确定', [scriptblock]$OnOk)
+    param([string]$Title, [string]$Message, [string]$OkText = '确定', [scriptblock]$OnOk, [string]$CancelText = '取消', [scriptblock]$OnCancel)
     $ui.OverlayIcon.Text = [char]0xE7BA
     Set-Text $ui.OverlayTitle $Title; Set-Text $ui.OverlayMessage $Message; Set-Text $ui.BtnOverlayOk $OkText
-    $ui.BtnOverlayCancel.Visibility = 'Visible'; $script:OverlayOk = $OnOk; $ui.Overlay.Visibility = 'Visible'; Fade-In $ui.Overlay 130
+    Set-Text $ui.BtnOverlayCancel $CancelText
+    $ui.BtnOverlayCancel.Visibility = 'Visible'; $script:OverlayOk = $OnOk; $script:OverlayCancel = $OnCancel; $ui.Overlay.Visibility = 'Visible'; Fade-In $ui.Overlay 130
 }
-$ui.BtnOverlayCancel.Add_Click({ Hide-Overlay })
+$ui.BtnOverlayCancel.Add_Click({ $callback = $script:OverlayCancel; Hide-Overlay; if ($callback) { & $callback } })
 $ui.BtnOverlayOk.Add_Click({ $callback = $script:OverlayOk; Hide-Overlay; if ($callback) { & $callback } })
 
 $pages = @{ home = $ui.PageHome; network = $ui.PageNetwork; doctor = $ui.PageDoctor; shield = $ui.PageShield; log = $ui.PageLog }
@@ -735,4 +864,5 @@ if ($CaptureTo) {
     $encoder = New-Object System.Windows.Media.Imaging.PngBitmapEncoder; $encoder.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($bitmap))
     $stream = [IO.File]::Create($CaptureTo); $encoder.Save($stream); $stream.Close(); $win.Close(); return
 }
-[void]$win.ShowDialog()
+[void]$win.Show()
+[System.Windows.Threading.Dispatcher]::Run()
