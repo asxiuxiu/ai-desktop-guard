@@ -1,7 +1,7 @@
 ﻿#requires -Version 5.1
 [CmdletBinding()]
 param(
-    [ValidateSet('menu', 'launch', 'doctor', 'status', 'align', 'restore', 'lock-install', 'lock-remove', 'trust-ip', 'trust-region', 'route-enable', 'route-disable', 'route-add', 'route-remove', 'route-test', 'proxy-save', 'github-optimize', 'github-test', 'github-restore', 'logs', 'install-shortcuts', 'open-config')]
+    [ValidateSet('menu', 'launch', 'doctor', 'status', 'align', 'restore', 'lock-install', 'lock-remove', 'trust-ip', 'trust-region', 'route-enable', 'route-disable', 'route-add', 'route-remove', 'route-test', 'proxy-save', 'proxy-ensure', 'proxy-status', 'proxy-restore', 'proxy-watch-install', 'proxy-watch-remove', 'github-optimize', 'github-test', 'github-restore', 'logs', 'install-shortcuts', 'open-config')]
     [string]$Action = 'menu',
 
     [ValidateSet('claude', 'codex')]
@@ -17,7 +17,8 @@ param(
     [string]$StatusFile,
     [string]$Domain,
     [string]$ProxyUrl,
-    [int]$MaxAge = 0
+    [int]$MaxAge = 0,
+    [switch]$EnsureProxy
 )
 
 $ErrorActionPreference = 'Stop'
@@ -302,9 +303,14 @@ function Get-SystemBypassRules {
 }
 
 function Get-NoProxyRules {
-    $rules = @('localhost', '127.0.0.1', '::1') + @(Get-DirectDomains)
+    $domains = @()
+    if ($script:Config.routing) {
+        $domains += @($script:Config.routing.directDomains)
+        $domains += @($script:Config.routing.customDomains)
+    }
+    $rules = @('localhost', '127.0.0.1', '::1') + @($domains | Where-Object { $_ })
     foreach ($suffix in @(Get-DirectSuffixes)) { $rules += '.' + $suffix }
-    return @($rules | Sort-Object -Unique)
+    return @($rules | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() } | Sort-Object -Unique)
 }
 
 function Expand-BypassDomains {
@@ -498,9 +504,15 @@ function Enable-Routing {
         foreach ($suffix in @(Get-DirectSuffixes)) { $noProxyRules += '.' + $suffix }
         Write-Log 'route-noproxy-compact' @{ reason = 'Windows environment variable length limit' }
     }
-    $noProxy = @(([Environment]::GetEnvironmentVariable('NO_PROXY', 'User') -split ',') + $noProxyRules | Where-Object { $_ } | ForEach-Object { $_.Trim() } | Sort-Object -Unique)
-    [Environment]::SetEnvironmentVariable('NO_PROXY', ($noProxy -join ','), 'User')
-    [Environment]::SetEnvironmentVariable('no_proxy', ($noProxy -join ','), 'User')
+    $noProxyBase = [Environment]::GetEnvironmentVariable('NO_PROXY', 'User')
+    if ($backup.active -and $null -ne $backup.originalNoProxy) { $noProxyBase = [string]$backup.originalNoProxy }
+    $noProxy = @(([string]$noProxyBase -split ',') + $noProxyRules | Where-Object { $_ } | ForEach-Object { $_.Trim() } | Sort-Object -Unique)
+    $noProxyText = $noProxy -join ','
+    if (Get-Command Set-FailoverUserEnvironment -ErrorAction SilentlyContinue) {
+        Set-FailoverUserEnvironment -Values @{ NO_PROXY = $noProxyText }
+    } else {
+        [Environment]::SetEnvironmentVariable('NO_PROXY', $noProxyText, 'User')
+    }
     $backup.active = $true
     $backup | Add-Member -NotePropertyName managedRules -NotePropertyValue $newManaged -Force
     [IO.File]::WriteAllText($RoutingBackupPath, ($backup | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding $false))
@@ -515,8 +527,11 @@ function Disable-Routing {
     Set-ItemProperty -Path $settings.Path -Name ProxyOverride -Value ([string]$backup.originalBypass)
     if ($backup.originalAutoConfig) { Set-ItemProperty -Path $settings.Path -Name AutoConfigURL -Value ([string]$backup.originalAutoConfig) }
     else { Remove-ItemProperty -Path $settings.Path -Name AutoConfigURL -ErrorAction SilentlyContinue }
-    [Environment]::SetEnvironmentVariable('NO_PROXY', $backup.originalNoProxy, 'User')
-    [Environment]::SetEnvironmentVariable('no_proxy', $backup.originalNoProxyLow, 'User')
+    if (Get-Command Set-FailoverUserEnvironment -ErrorAction SilentlyContinue) {
+        Set-FailoverUserEnvironment -Values @{ NO_PROXY = ($backup.originalNoProxy -as [string]) }
+    } else {
+        [Environment]::SetEnvironmentVariable('NO_PROXY', $backup.originalNoProxy, 'User')
+    }
     $backup.active = $false
     $backup | Add-Member -NotePropertyName disabledAt -NotePropertyValue (Get-Date).ToString('o') -Force
     [IO.File]::WriteAllText($RoutingBackupPath, ($backup | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding $false))
@@ -1423,6 +1438,7 @@ function Invoke-Launch {
         Write-Host '缺少 -App 参数（claude 或 codex）。' -ForegroundColor Red
         return 2
     }
+    try { [void](Invoke-ProxyFailover -Quiet -Reason 'launch') } catch { Write-Log 'proxy-failover-error' @{ error = $_.Exception.Message } }
 
     $appInfo = $null
     try {
@@ -1565,6 +1581,7 @@ function Invoke-Launch {
 
 function Invoke-Doctor {
     Show-Banner
+    try { [void](Invoke-ProxyFailover -Quiet -Reason 'doctor') } catch { Write-Log 'proxy-failover-error' @{ error = $_.Exception.Message } }
     Write-Host '环境体检（不启动应用）' -ForegroundColor Cyan
     $overall = 0
     $probe = Get-EnvironmentProbe -MaxAge 0
@@ -1605,6 +1622,9 @@ function Invoke-Doctor {
 }
 
 function Invoke-Status {
+    if ($EnsureProxy) {
+        try { [void](Invoke-ProxyFailover -Quiet -Reason 'status') } catch { Write-Log 'proxy-failover-error' @{ error = $_.Exception.Message } }
+    }
     $probe = Get-EnvironmentProbe -MaxAge $MaxAge
     $state = Get-State
     $apps = [ordered]@{}
@@ -1672,6 +1692,7 @@ function Invoke-Status {
             ok  = [bool]$probe.ProxyOk
         }
         routing     = $routingStatus
+        failover    = Get-ProxyFailoverStatus
         github      = Get-GithubStatus
         ip          = $probe.Ip
         fraud       = $probe.Fraud
@@ -1998,9 +2019,9 @@ function Invoke-ProxySave {
     $config = Get-Config
     $config.proxy.url = $url
     Save-Config $config
-    foreach ($name in @('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy')) {
-        [Environment]::SetEnvironmentVariable($name, $url, 'User')
-    }
+    $envValues = @{}
+    foreach ($name in @($script:FailoverEnvNames)) { $envValues[$name] = $url }
+    Set-FailoverUserEnvironment -Values $envValues
     $settings = Get-InternetSettings
     if ((Get-RoutingStatus).Enabled) {
         Set-ItemProperty -Path $settings.Path -Name ProxyEnable -Value 1 -Type DWord
@@ -2193,6 +2214,8 @@ function Show-Menu {
 # 入口
 # ---------------------------------------------------------------------------
 
+. (Join-Path $ScriptRoot 'modules\ProxyFailover.ps1')
+
 if ($MyInvocation.InvocationName -eq '.') { return }
 
 . (Join-Path $ScriptRoot 'modules\GitHub.ps1')
@@ -2266,6 +2289,14 @@ try {
         'route-remove' { exit (Invoke-RouteAction 'route-remove') }
         'route-test' { exit (Invoke-RouteTest) }
         'proxy-save' { exit (Invoke-ProxySave) }
+        'proxy-ensure' { exit (Invoke-ProxyEnsureAction) }
+        'proxy-status' { exit (Invoke-ProxyStatusAction) }
+        'proxy-restore' {
+            Restore-ProxyFailoverSettings
+            exit 0
+        }
+        'proxy-watch-install' { exit (Invoke-ProxyWatchInstall) }
+        'proxy-watch-remove' { exit (Invoke-ProxyWatchRemove) }
         'github-optimize' { exit (Invoke-GithubOptimize) }
         'github-test' { exit (Invoke-GithubTest) }
         'github-restore' { exit (Invoke-GithubRestore) }

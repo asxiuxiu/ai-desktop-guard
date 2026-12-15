@@ -233,9 +233,18 @@ function Check-Of($App, [string]$Name) {
 }
 function Apply-Header($Status) {
     $fail = [int]$Status.health.fail; $warn = [int]$Status.health.warn; $proxyOk = [bool]$Status.proxy.ok
+    $fo = $Status.failover; $failOpen = [bool]($fo -and $fo.failOpen)
+    $proxyLabel = if ($fo -and $fo.activeTool -and $fo.mode -eq 'proxy') { [string]$fo.activeTool } else { '当前代理' }
     if (-not $proxyOk) {
-        Set-Dot $ui.StatusDot '#E9778B'; Set-Dot $ui.HeroDot '#E9778B'; Set-Text $ui.StatusText 'Veee 未连接'
-        Set-Text $ui.HeroTitle 'Veee 好像睡着了'; Set-Text $ui.GreetingSub '先启动 Veee，再回来刷新状态'
+        if ($failOpen) {
+            Set-Dot $ui.StatusDot '#E5AA45'; Set-Dot $ui.HeroDot '#E5AA45'; Set-Text $ui.StatusText '直连兜底中'
+            Set-Text $ui.HeroTitle '代理暂时都不可用，Kimi 仍可用'
+            Set-Text $ui.GreetingSub '已清空失效代理并切直连，代理恢复后自动切回'
+        } else {
+            Set-Dot $ui.StatusDot '#E9778B'; Set-Dot $ui.HeroDot '#E9778B'; Set-Text $ui.StatusText '所有代理不可用'
+            Set-Text $ui.HeroTitle '没有检测到可用本机代理'
+            Set-Text $ui.GreetingSub 'Kimi Code 与国内服务可直连；启动任一代理后自动接管'
+        }
     } elseif ($fail -gt 0) {
         Set-Dot $ui.StatusDot '#E9778B'; Set-Dot $ui.HeroDot '#E5AA45'; Set-Text $ui.StatusText ("{0} 项需要处理" -f $fail)
         Set-Text $ui.HeroTitle '还有一点点小状况'; Set-Text $ui.GreetingSub ("有 {0} 项阻断，查看体检就能定位原因" -f $fail)
@@ -251,9 +260,12 @@ function Apply-Header($Status) {
     $hello = if ($hour -lt 5) { '夜深了' } elseif ($hour -lt 11) { '早上好' } elseif ($hour -lt 18) { '下午好' } else { '晚上好' }
     Set-Text $ui.Greeting ("{0}，{1}" -f $hello, $env:USERNAME)
     if ($Status.ip) {
-        Set-Text $ui.HeroSub ("{0}, {1} · {2} · 海外走 Veee，国内走直连" -f $Status.ip.region, $Status.ip.country, $Status.ip.ip)
+        Set-Text $ui.HeroSub ("{0}, {1} · {2} · 海外走 {3}，国内走直连" -f $Status.ip.region, $Status.ip.country, $Status.ip.ip, $proxyLabel)
         Set-Text $ui.HeroRegion ("{0}, {1}" -f $Status.ip.region, $Status.ip.country)
-    } else { Set-Text $ui.HeroRegion '地区未知' }
+    } else {
+        Set-Text $ui.HeroRegion '地区未知'
+        if ($failOpen) { Set-Text $ui.HeroSub '直连兜底：Kimi Code / 国内服务可用，代理恢复后自动切回' }
+    }
     if ($Status.routing.Enabled) {
         Set-Text $ui.HeroRoute $(if ($Status.routing.Effective) { "智能分流 · $($Status.routing.Domains.Count) 域名 + $($Status.routing.Suffixes.Count) 后缀" } else { '分流规则待修复' })
     } else { Set-Text $ui.HeroRoute '智能分流未启用' }
@@ -285,7 +297,11 @@ function Apply-Card([string]$Key, $App) {
 }
 function Apply-Tiles($Status) {
     $items = New-Object System.Collections.ArrayList
-    [void]$items.Add([pscustomobject]@{ Label = 'Veee 代理'; Value = $(if ($Status.proxy.ok) { '已连接' } else { '未连接' }); Hint = $Status.proxy.url; Dot = $(if ($Status.proxy.ok) { '#48B995' } else { '#E9778B' }) })
+    $fo = $Status.failover; $failOpen = [bool]($fo -and $fo.failOpen)
+    $failLabel = if ($Status.proxy.ok) { '已连接' } elseif ($failOpen) { '直连兜底' } else { '不可用' }
+    $failHint = if ($Status.proxy.ok) { if ($fo) { "$($fo.activeTool) · $($Status.proxy.url)" } else { $Status.proxy.url } } elseif ($failOpen) { 'Kimi Code / 国内服务直连可用' } else { $Status.proxy.url }
+    $failDot = if ($Status.proxy.ok) { '#48B995' } elseif ($failOpen) { '#E5AA45' } else { '#E9778B' }
+    [void]$items.Add([pscustomobject]@{ Label = 'AI 代理链路'; Value = $failLabel; Hint = $failHint; Dot = $failDot })
     [void]$items.Add([pscustomobject]@{ Label = '出口地区'; Value = $(if ($Status.ip) { "$($Status.ip.region), $($Status.ip.country)" } else { '—' }); Hint = $(if ($Status.ip) { $Status.ip.ip } else { '无法读取' }); Dot = '#8D7FE1' })
     [void]$items.Add([pscustomobject]@{ Label = '智能分流'; Value = $(if ($Status.routing.Enabled) { if ($Status.routing.Effective) { '运行中' } else { '待修复' } } else { '未启用' }); Hint = "$($Status.routing.Domains.Count) 域名 · $($Status.routing.Suffixes.Count) 后缀"; Dot = $(if ($Status.routing.Effective) { '#48B995' } elseif ($Status.routing.Enabled) { '#E5AA45' } else { '#A29EB2' }) })
     $dns = Check-Of $Status.apps.claude 'DNS 出口'
@@ -311,29 +327,31 @@ function Apply-RouteList($Route) {
         Set-Text $ui.DomainFooterText '规则来源见 rules\SOURCES.md'
     } else {
         foreach ($domain in @($Route.ProxyDomains)) { [void]$rows.Add([pscustomobject]@{ Domain = $domain; IsCustom = $false; Kind = 'PROXY'; BadgeBg = '#E4F3ED'; BadgeColor = '#4B927D' }) }
-        Set-Text $ui.DomainCount "$($Route.ProxyDomains.Count) 个海外域名 · 未命中也走 Veee"
+        Set-Text $ui.DomainCount "$($Route.ProxyDomains.Count) 个海外域名 · 未命中也走当前代理"
         Set-Text $ui.DomainFooterText '海外规则优先于国内规则 · 只读名单'
     }
     $ui.RouteList.ItemsSource = $rows
 }
 function Apply-Network($Status) {
     $route = $Status.routing
-    Set-Dot $ui.NetworkHeroDot $(if ($route.ProxyOk) { '#48B995' } else { '#E9778B' })
-    Set-Text $ui.NetworkHeroTitle $(if ($route.ProxyOk) { 'Veee 已连接' } else { 'Veee 代理未连接' })
-    Set-Text $ui.NetworkHeroSub $(if ($Status.ip) { "出口 $($Status.ip.ip) · $($Status.ip.region), $($Status.ip.country)" } else { '暂时无法读取代理出口' })
+    $fo = $Status.failover; $failOpen = [bool]($fo -and $fo.failOpen)
+    $proxyLabel = if ($fo -and $fo.activeTool -and $fo.mode -eq 'proxy') { [string]$fo.activeTool } else { '当前代理' }
+    Set-Dot $ui.NetworkHeroDot $(if ($route.ProxyOk) { '#48B995' } elseif ($failOpen) { '#E5AA45' } else { '#E9778B' })
+    Set-Text $ui.NetworkHeroTitle $(if ($route.ProxyOk) { "$proxyLabel 已连接" } elseif ($failOpen) { '已切换直连兜底' } else { '代理未连接' })
+    Set-Text $ui.NetworkHeroSub $(if ($Status.ip) { "出口 $($Status.ip.ip) · $($Status.ip.region), $($Status.ip.country)" } elseif ($failOpen) { '无可用本机代理 · Kimi Code / 国内直连可用 · 代理恢复后自动接管' } else { '暂时无法读取代理出口' })
     if ($route.Enabled) {
         Set-Text $ui.RouteBadgeText $(if ($route.Effective) { '分流运行中' } else { "$($route.MissingRules) 条规则缺失" })
         Set-Text $ui.BtnRouteToggle $(if ($route.Effective) { '关闭智能分流' } else { '修复分流规则' })
         Set-Text $ui.NetworkRouteHint $(if ($route.Effective) { "本机 PAC 运行中 · $($route.Domains.Count) 域名 + $($route.Suffixes.Count) 后缀" } else { '点「修复分流规则」重新生成 PAC 并补齐兜底规则' })
     } else {
-        Set-Text $ui.RouteBadgeText '未启用'; Set-Text $ui.BtnRouteToggle '启用智能分流'; Set-Text $ui.NetworkRouteHint '启用前自动备份，关闭不会停止 Veee'
+        Set-Text $ui.RouteBadgeText '未启用'; Set-Text $ui.BtnRouteToggle '启用智能分流'; Set-Text $ui.NetworkRouteHint '启用前自动备份，关闭不会停止当前代理'
     }
     if ($route.AutoConfigUrl -and $route.AutoConfigUrl -ne $route.PacUrl) { Set-Text $ui.NetworkRouteHint "检测到其他 PAC：$($route.AutoConfigUrl)，请先确认它与本工具不冲突" }
     $stats = New-Object System.Collections.ArrayList
     [void]$stats.Add([pscustomobject]@{ Label = 'HTTP 代理'; Value = $(if ($route.ProxyOk) { '可用' } else { '不可用' }); Hint = $route.ProxyUrl })
-    [void]$stats.Add([pscustomobject]@{ Label = 'SOCKS5'; Value = $route.SocksUrl; Hint = '由 Veee 提供' })
+    [void]$stats.Add([pscustomobject]@{ Label = 'SOCKS5'; Value = $(if ($route.SocksUrl) { $route.SocksUrl } else { '—' }); Hint = '由当前代理提供' })
     [void]$stats.Add([pscustomobject]@{ Label = '直连出口'; Value = $(if ($Status.direct) { $Status.direct.country } else { '—' }); Hint = $(if ($Status.direct) { $Status.direct.ip } else { '无法读取' }) })
-    [void]$stats.Add([pscustomobject]@{ Label = 'Veee 进程'; Value = $(if ($route.VeeeRunning) { '正在运行' } else { '未运行' }); Hint = "$($route.VeeeProcesses) 个进程" })
+    [void]$stats.Add([pscustomobject]@{ Label = '自动容错'; Value = $(if ($fo -and $fo.failOpen) { '直连兜底' } elseif ($route.ProxyOk) { '自动切换' } else { '待恢复' }); Hint = $(if ($fo -and $fo.lastProbeAt) { '上次探测 ' + $fo.lastProbeAt } else { '未巡检' }) })
     $ui.NetworkStats.ItemsSource = $stats
     Apply-RouteList $route
     if (-not $ui.ProxyPortInput.IsKeyboardFocused) { try { Set-Text $ui.ProxyPortInput ([Uri]$route.ConfiguredUrl).Port } catch { } }
@@ -348,7 +366,7 @@ function Apply-Network($Status) {
     $github = $Status.github
     if ($github) {
         Set-Text $ui.GithubBadge $(if ($github.SshOptimized) { '已优化' } else { '可优化' })
-        Set-Text $ui.GithubStatus $(if ($github.SshOptimized) { 'HTTPS / SSH 均走 Veee · SSH 443 通道' } else { 'HTTPS 走 Veee · SSH 仍使用默认通道' })
+        Set-Text $ui.GithubStatus $(if ($github.SshOptimized) { 'HTTPS / SSH 均走当前代理 · SSH 443 通道' } else { 'HTTPS 走当前代理 · SSH 仍使用默认通道' })
         if ($github.LastTest) {
             $test = $github.LastTest
             Set-Text $ui.GithubDetail "HTTPS $($test.HttpsMs) ms · SSH $($test.SshMs) ms · $(if ($test.Ok) { '两项均通过' } else { '需要检查' })"
@@ -456,7 +474,7 @@ function Start-StatusRefresh([int]$MaxAge = 45, [switch]$Quiet) {
     $file = Join-Path $env:TEMP ('aiguard-status-' + [guid]::NewGuid().ToString('N') + '.json')
     if ($Quiet -and $script:Status) { Set-Text $ui.LastScanText '正在后台刷新…' }
     else { Set-Busy $true '正在检测环境…' }
-    [void](Start-Launcher -ArgLine "-Action status -StatusFile `"$file`" -NonInteractive -MaxAge $MaxAge" -Kind status -StatusFile $file)
+    [void](Start-Launcher -ArgLine "-Action status -StatusFile `"$file`" -NonInteractive -MaxAge $MaxAge -EnsureProxy" -Kind status -StatusFile $file)
     if ($script:Job) { $script:Job | Add-Member -NotePropertyName Quiet -NotePropertyValue ([bool]$Quiet) -Force }
 }
 function Start-Launch([string]$Key, [switch]$CloseRunning, [switch]$AcceptNewRegion) {
@@ -510,7 +528,7 @@ function Complete-Job {
             try {
                 $result = [IO.File]::ReadAllText($job.StatusFile, [Text.Encoding]::UTF8) | ConvertFrom-Json
                 if ($script:Status) { $script:Status.routing.LastTest = $result; Apply-Network $script:Status }
-                Show-Toast $(if ($result.Ok) { '分流验证通过：Kimi 直连，Claude 走 Veee' } else { '分流已测试，但结果不完全符合预期' }) $(if ($result.Ok) { 'ok' } else { 'warn' })
+                Show-Toast $(if ($result.Ok) { '分流验证通过：Kimi 直连，Claude 走代理' } else { '分流已测试，但结果不完全符合预期' }) $(if ($result.Ok) { 'ok' } else { 'warn' })
             } catch { }
             Remove-Item $job.StatusFile -Force -ErrorAction SilentlyContinue
         }
@@ -536,11 +554,11 @@ function Complete-Job {
 }
 $script:Timer.Add_Tick({ if ($script:Job) { Complete-Job } }); $script:Timer.Start()
 
-$eventNames = @{ 'launch-ok' = '启动成功'; 'launch-blocked' = '启动被拦截'; 'launch-failed' = '启动失败'; 'launch-abort-region' = '地区变化中止'; 'launch-not-detected' = '未检测到窗口'; doctor = '环境体检'; align = '系统对齐'; restore = '恢复系统'; 'lock-install' = '安装网络锁'; 'lock-remove' = '移除网络锁'; 'trust-region' = '记录可信地区'; 'route-enable' = '启用智能分流'; 'route-disable' = '关闭智能分流'; 'route-add' = '添加直连域名'; 'route-remove' = '移除直连域名'; 'route-test' = '分流自检'; 'proxy-save' = '保存代理端口'; 'github-optimize' = 'GitHub 一键优化'; 'github-test' = 'GitHub 链路测试'; 'github-restore' = '恢复 GitHub 配置'; activate = '激活应用'; fatal = '错误' }
-$logKeyNames = @{ app = '应用'; ip = 'IP'; timezone = '时区'; country = '国家'; region = '地区'; domain = '域名'; domains = '域名数'; proxy = '代理'; failures = '失败项'; count = '数量'; version = '版本'; ok = '结果'; error = '错误'; kimi = 'Kimi'; claude = 'Claude'; httpsMs = 'HTTPS ms'; sshMs = 'SSH ms'; sshRoute = 'SSH 通道' }
+$eventNames = @{ 'launch-ok' = '启动成功'; 'launch-blocked' = '启动被拦截'; 'launch-failed' = '启动失败'; 'launch-abort-region' = '地区变化中止'; 'launch-not-detected' = '未检测到窗口'; doctor = '环境体检'; align = '系统对齐'; restore = '恢复系统'; 'lock-install' = '安装网络锁'; 'lock-remove' = '移除网络锁'; 'trust-region' = '记录可信地区'; 'route-enable' = '启用智能分流'; 'route-disable' = '关闭智能分流'; 'route-add' = '添加直连域名'; 'route-remove' = '移除直连域名'; 'route-test' = '分流自检'; 'proxy-save' = '保存代理端口'; 'proxy-failover-switch' = '代理自动切换'; 'proxy-failover-recover' = '代理恢复'; 'proxy-failover-direct' = '直连兜底'; 'proxy-failover-repair' = '分流修复'; 'proxy-failover-restore' = '恢复代理配置'; 'proxy-failover-warn' = '代理容错提醒'; 'proxy-failover-error' = '代理容错错误'; 'proxy-watch-install' = '安装自动巡检'; 'proxy-watch-remove' = '移除自动巡检'; 'github-optimize' = 'GitHub 一键优化'; 'github-test' = 'GitHub 链路测试'; 'github-restore' = '恢复 GitHub 配置'; activate = '激活应用'; fatal = '错误' }
+$logKeyNames = @{ app = '应用'; ip = 'IP'; timezone = '时区'; country = '国家'; region = '地区'; domain = '域名'; domains = '域名数'; proxy = '代理'; from = '原代理'; to = '新代理'; tool = '工具'; mode = '模式'; reason = '原因'; message = '信息'; failures = '失败项'; count = '数量'; version = '版本'; ok = '结果'; error = '错误'; kimi = 'Kimi'; claude = 'Claude'; httpsMs = 'HTTPS ms'; sshMs = 'SSH ms'; sshRoute = 'SSH 通道' }
 function Format-LogDetail($Entry) {
     $parts = @()
-    foreach ($key in @('app', 'ip', 'country', 'region', 'domain', 'domains', 'proxy', 'failures', 'count', 'version', 'ok', 'kimi', 'claude', 'httpsMs', 'sshMs', 'sshRoute', 'error')) {
+    foreach ($key in @('app', 'ip', 'country', 'region', 'tool', 'from', 'to', 'mode', 'reason', 'domain', 'domains', 'proxy', 'failures', 'count', 'message', 'version', 'ok', 'kimi', 'claude', 'httpsMs', 'sshMs', 'sshRoute', 'error')) {
         $value = $Entry.$key; if ($null -eq $value -or "$value" -eq '') { continue }
         if ($value -is [array]) { $value = $value -join ' / ' }
         if ($key -eq 'app') { if ($value -eq 'claude') { $value = 'Claude' } elseif ($value -eq 'codex') { $value = 'Codex' } }
@@ -603,7 +621,7 @@ $ui.BtnLockRemove.Add_Click({
 })
 $ui.BtnRouteToggle.Add_Click({
     if (-not $script:Status) { return }
-    if ($script:Status.routing.Enabled) { Show-Confirm -Title '关闭智能分流' -Message "将恢复启用前的绕过列表和 NO_PROXY。`n`n不会关闭 Veee，也不会改变当前代理端口。" -OkText '关闭分流' -OnOk { Start-Action route-disable '正在恢复绕过规则…' } }
+    if ($script:Status.routing.Enabled) { Show-Confirm -Title '关闭智能分流' -Message "将恢复启用前的绕过列表和 NO_PROXY。`n`n不会关闭代理客户端，也不会改变当前代理端口。" -OkText '关闭分流' -OnOk { Start-Action route-disable '正在恢复绕过规则…' } }
     else { Start-Action route-enable '正在启用智能分流…' }
 })
 $ui.BtnRouteTest.Add_Click({
@@ -624,23 +642,23 @@ $ui.BtnDomainRemove.Add_Click({
     $selected = $ui.RouteList.SelectedItem
     if (-not $selected) { Show-Toast '先在名单里选中一个自定义域名' 'warn'; return }
     if (-not $selected.IsCustom) { Show-Toast '这是内置域名，可在 config.json 中调整' 'warn'; return }
-    Show-Confirm -Title '移除直连域名' -Message "移除 $($selected.Domain) 后，该域名及其子域名会重新走 Veee。" -OkText '移除' -OnOk ({ Start-Action route-remove '正在移除域名…' -ExtraArgs "-Domain `"$($selected.Domain)`"" }.GetNewClosure())
+    Show-Confirm -Title '移除直连域名' -Message "移除 $($selected.Domain) 后，该域名及其子域名会重新走代理。" -OkText '移除' -OnOk ({ Start-Action route-remove '正在移除域名…' -ExtraArgs "-Domain `"$($selected.Domain)`"" }.GetNewClosure())
 })
 $ui.BtnProxySave.Add_Click({
     $port = 0
     if (-not [int]::TryParse($ui.ProxyPortInput.Text, [ref]$port) -or $port -lt 1 -or $port -gt 65535) { Show-Toast '请输入 1–65535 的有效端口' 'warn'; return }
-    Show-Confirm -Title '保存 Veee HTTP 端口' -Message "将使用 http://127.0.0.1:$port，并同步到系统代理、应用启动参数和用户代理环境变量。`n`n请确认它与 Veee 的实际 HTTP 端口一致。" -OkText '保存端口' -OnOk ({ Start-Action proxy-save '正在保存端口…' -ExtraArgs "-ProxyUrl `"http://127.0.0.1:$port`"" }.GetNewClosure())
+    Show-Confirm -Title '手动指定 HTTP 代理端口' -Message "将使用 http://127.0.0.1:$port，并同步到系统代理、应用启动参数和用户代理环境变量。`n`n一般情况下无需手动填写：自动容错会探测本机代理并在失效时自动切换。" -OkText '保存端口' -OnOk ({ Start-Action proxy-save '正在保存端口…' -ExtraArgs "-ProxyUrl `"http://127.0.0.1:$port`"" }.GetNewClosure())
 })
 function Start-GithubTestAction([string]$Action, [string]$Label) {
     $file = Join-Path $env:TEMP ('aiguard-github-' + [guid]::NewGuid().ToString('N') + '.json')
     Start-Action $Action $Label -Kind github-test -StatusFile $file -ExtraArgs "-StatusFile `"$file`""
 }
-$ui.BtnGithubOptimize.Add_Click({ Show-Confirm -Title '一键优化 GitHub' -Message "将 Git 全局 HTTPS 代理设为当前 Veee 地址，SSH 改为 ssh.github.com:443 并通过 Veee。`n`n原 Git 配置值与 SSH config 会备份，可随时恢复。" -OkText '开始优化' -OnOk { Start-GithubTestAction github-optimize '正在优化并实测 GitHub…' } })
+$ui.BtnGithubOptimize.Add_Click({ Show-Confirm -Title '一键优化 GitHub' -Message "将 Git 全局 HTTPS 代理设为当前可用代理地址，SSH 改为 ssh.github.com:443 并通过当前代理。`n`n原 Git 配置值与 SSH config 会备份，可随时恢复。" -OkText '开始优化' -OnOk { Start-GithubTestAction github-optimize '正在优化并实测 GitHub…' } })
 $ui.BtnGithubHome.Add_Click({ $ui.BtnGithubOptimize.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) })
 $ui.BtnGithubTest.Add_Click({ Start-GithubTestAction github-test '正在测试 GitHub HTTPS / SSH…' })
 $ui.BtnGithubRestore.Add_Click({
     if (-not $script:Status.github.BackupExists) { Show-Toast '还没有可恢复的 GitHub 配置备份' 'warn'; return }
-    Show-Confirm -Title '恢复 GitHub 原配置' -Message '将恢复优化前的 Git 全局配置值与 SSH config。Veee 智能分流本身不受影响。' -OkText '恢复原配置' -OnOk { Start-Action github-restore '正在恢复 GitHub 配置…' }
+    Show-Confirm -Title '恢复 GitHub 原配置' -Message '将恢复优化前的 Git 全局配置值与 SSH config。智能分流与代理容错本身不受影响。' -OkText '恢复原配置' -OnOk { Start-Action github-restore '正在恢复 GitHub 配置…' }
 })
 $ui.BtnOpenVeee.Add_Click({
     try {
@@ -670,7 +688,7 @@ $win.Add_Loaded({
     if ($SyncStatus -or $CaptureTo) {
         Set-Busy $true '正在检测环境…'
         $file = Join-Path $env:TEMP ('aiguard-capture-' + [guid]::NewGuid().ToString('N') + '.json')
-        $args = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Action status -StatusFile "{1}" -NonInteractive -MaxAge {2}' -f $Launcher, $file, $(if ($SyncStatus) { 0 } else { 45 })
+        $args = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Action status -StatusFile "{1}" -NonInteractive -MaxAge {2} -EnsureProxy' -f $Launcher, $file, $(if ($SyncStatus) { 0 } else { 45 })
         [void](Start-Process powershell.exe -ArgumentList $args -WindowStyle Hidden -PassThru -Wait)
         if (Test-Path $file) {
             try {

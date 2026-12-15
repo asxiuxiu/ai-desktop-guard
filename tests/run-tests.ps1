@@ -176,7 +176,9 @@ try {
         $systemRules = @(Get-SystemBypassRules)
         foreach ($item in @('localhost', '*.kimi.com', '*.cn')) { Assert-Contains $systemRules $item }
         $noProxy = @(Get-NoProxyRules)
-        foreach ($item in @('localhost', 'kimi.com', '.cn')) { Assert-Contains $noProxy $item }
+        foreach ($item in @('localhost', 'kimi.com', '.cn', 'api.kimi.com')) { Assert-Contains $noProxy $item }
+        Assert-True (($noProxy -join ',').Length -lt 8000) "NO_PROXY 过长，可能超过 Windows 环境变量上限：$(($noProxy -join ',').Length)"
+        Assert-True ($noProxy -notcontains 'github.com') '海外域名不应写入 NO_PROXY'
     }
 
     Test-Case 'PAC 地址使用配置端口' {
@@ -383,6 +385,114 @@ console.log('ok ' + cases.length);
     }
 
     Write-Host ''
+    Write-Host '== 代理自动容错 ==' -ForegroundColor Cyan
+
+    Test-Case '配置包含代理容错默认项' {
+        Assert-True ($null -ne $script:Config.failover) '缺少 failover 配置'
+        Assert-True ([bool]$script:Config.failover.enabled) 'failover 未启用'
+        Assert-True ([bool]$script:Config.failover.requireRegionMatch) '应默认要求地区匹配'
+        Assert-True ([int]$script:Config.failover.probeTimeoutSec -ge 2) '探测超时过短'
+        Assert-True (@($script:Config.failover.preferTools).Count -ge 1) '缺少代理优先级'
+    }
+
+    Test-Case '回环代理地址规范化并拒绝非本机地址' {
+        $info = Test-LoopbackProxyUrl 'http://localhost:15236/'
+        Assert-True ($null -ne $info) 'localhost 应被识别'
+        Assert-Equal $info.Url 'http://127.0.0.1:15236'
+        Assert-Equal (Test-LoopbackProxyUrl 'http://127.0.0.1:7897').Key '127.0.0.1:7897'
+        Assert-True ($null -eq (Test-LoopbackProxyUrl 'http://10.0.0.2:8080')) '应拒绝非回环地址'
+        Assert-True ($null -eq (Test-LoopbackProxyUrl 'socks5://127.0.0.1:1080')) 'HTTP 代理层只接受 http/混合端口'
+        Assert-True ($null -eq (Test-LoopbackProxyUrl '')) '空地址应返回 null'
+    }
+
+    Test-Case '解析 Clash 配置中的端口与控制器' {
+        $yaml = @'
+mixed-port: 7897
+socks-port: 7898
+port: 7899
+external-controller: 127.0.0.1:9097
+external-controller-pipe: \\.\pipe\verge-mihomo
+secret: set-your-secret
+'@
+        $config = ConvertFrom-ClashConfigText -Text $yaml
+        Assert-Equal $config.MixedPort 7897
+        Assert-Equal $config.SocksPort 7898
+        Assert-Equal $config.HttpPort 7899
+        Assert-Equal $config.Controller '127.0.0.1:9097'
+        Assert-Equal $config.Pipe '\\.\pipe\verge-mihomo'
+        Assert-Equal $config.Secret 'set-your-secret'
+        $empty = ConvertFrom-ClashConfigText -Text "mixed-port: 0`nexternal-controller: ''"
+        Assert-Equal $empty.MixedPort 0
+        Assert-Equal $empty.Controller ''
+    }
+
+    Test-Case '解析出口 IP 与地区并判断地区匹配' {
+        $who = '{"ip":"1.2.3.4","success":true,"country_code":"US","region":"California","city":"Los Angeles","timezone":{"id":"America/Los_Angeles"}}'
+        $geo = ConvertFrom-FailoverGeoJson -Raw $who -Source 'ipwho'
+        Assert-Equal $geo.Country 'US'
+        Assert-Equal $geo.Region 'California'
+        Assert-Equal $geo.Timezone 'America/Los_Angeles'
+        $info = '{"ip":"5.6.7.8","country":"HK","region":"Hong Kong","city":"Hong Kong","timezone":"Asia/Hong_Kong"}'
+        $hk = ConvertFrom-FailoverGeoJson -Raw $info -Source 'ipinfo'
+        Assert-Equal $hk.Country 'HK'
+        Assert-True ($null -eq (ConvertFrom-FailoverGeoJson -Raw '{"success":false}' -Source 'ipwho')) '失败响应应为 null'
+        Assert-True ($null -eq (ConvertFrom-FailoverGeoJson -Raw 'not json' -Source 'ipinfo')) '非法 JSON 应为 null'
+
+        $policy = Get-FailoverRegionPolicy -TrustedRegions @('California')
+        Assert-True (Test-FailoverRegionMatch -Geo $geo -Policy $policy) '美国加州应匹配'
+        Assert-True (-not (Test-FailoverRegionMatch -Geo $hk -Policy $policy)) '香港不应匹配'
+        $texas = [pscustomobject]@{ Country = 'US'; Region = 'Texas'; Timezone = 'America/Chicago' }
+        Assert-True (-not (Test-FailoverRegionMatch -Geo $texas -Policy $policy)) '美国德州不应匹配'
+        $tzPolicy = [pscustomobject]@{ Country = 'US'; Regions = @(); Timezone = 'America/Los_Angeles' }
+        Assert-True (Test-FailoverRegionMatch -Geo $geo -Policy $tzPolicy) '无地区名单时应按预期时区兜底匹配'
+    }
+
+    Test-Case '候选代理选择：地区优先、当前粘滞、可配置兜底' {
+        $settings = [pscustomobject]@{ RequireRegionMatch = $true; AllowRegionMismatch = $false; PreferTools = @('Veee', 'Clash Verge') }
+        $veee = [pscustomobject]@{ Url = 'http://127.0.0.1:15236'; Tool = 'Veee'; Reachable = $true; RegionMatch = $true; LatencyMs = 300 }
+        $clash = [pscustomobject]@{ Url = 'http://127.0.0.1:7897'; Tool = 'Clash Verge'; Reachable = $true; RegionMatch = $true; LatencyMs = 100 }
+        $hk = [pscustomobject]@{ Url = 'http://127.0.0.1:7999'; Tool = 'Clash Verge'; Reachable = $true; RegionMatch = $false; LatencyMs = 50 }
+        $dead = [pscustomobject]@{ Url = 'http://127.0.0.1:1080'; Tool = 'Shadowsocks'; Reachable = $false; RegionMatch = $false; LatencyMs = 0 }
+        Assert-Equal (Select-FailoverCandidate -Probed @($hk, $dead, $clash, $veee) -Settings $settings).Tool 'Veee'
+        Assert-Equal (Select-FailoverCandidate -Probed @($hk, $dead, $clash, $veee) -Settings $settings -ActiveUrl $clash.Url).Url $clash.Url
+        Assert-Equal (Select-FailoverCandidate -Probed @($hk, $dead) -Settings $settings -ActiveUrl $veee.Url) $null
+        $allow = [pscustomobject]@{ RequireRegionMatch = $true; AllowRegionMismatch = $true; PreferTools = @('Veee') }
+        Assert-Equal (Select-FailoverCandidate -Probed @($hk, $dead) -Settings $allow).Url $hk.Url
+        $noRegion = [pscustomobject]@{ RequireRegionMatch = $false; AllowRegionMismatch = $false; PreferTools = @('Veee') }
+        Assert-Equal (Select-FailoverCandidate -Probed @($hk) -Settings $noRegion).Url $hk.Url
+    }
+
+    Test-Case 'Clash 代理组只挑选地区匹配的节点' {
+        $json = @'
+{
+  "proxies": {
+    "Proxy": { "type": "Selector", "now": "AutoSelect", "all": ["AutoSelect", "洛杉磯-2线 | 专线", "尊-香港-1线 | 专线"] },
+    "AutoSelect": { "type": "URLTest", "now": "尊-香港-1线 | 专线", "all": ["洛杉磯-2线 | 专线", "尊-香港-1线 | 专线"] },
+    "洛杉磯-2线 | 专线": { "type": "Vless", "alive": true },
+    "尊-香港-1线 | 专线": { "type": "Vless", "alive": true }
+  }
+}
+'@
+        $proxies = ($json | ConvertFrom-Json).proxies
+        $settings = [pscustomobject]@{ ClashRegionNodePattern = '洛杉磯|洛杉矶|Los Angeles|California|加州|美国|美國|\bUS\b|United States' }
+        $nodes = @(Get-ClashRescueCandidates -Proxies $proxies -GroupName 'Proxy' -Settings $settings)
+        Assert-Equal $nodes.Count 1
+        Assert-Equal $nodes[0] '洛杉磯-2线 | 专线'
+        $hkSettings = [pscustomobject]@{ ClashRegionNodePattern = '香港|Hong Kong' }
+        $hkNodes = @(Get-ClashRescueCandidates -Proxies $proxies -GroupName 'Proxy' -Settings $hkSettings)
+        Assert-Equal $hkNodes.Count 1
+        Assert-Equal $hkNodes[0] '尊-香港-1线 | 专线'
+    }
+
+    Test-Case 'Clash 命名管道分块响应按字节解码' {
+        $body = '{"name":"洛杉磯-2线","ok":true}'
+        $bodyBytes = [Text.Encoding]::UTF8.GetBytes($body)
+        $chunk = [Text.Encoding]::ASCII.GetBytes(("{0}`r`n" -f $bodyBytes.Length.ToString('x'))) + $bodyBytes + [Text.Encoding]::ASCII.GetBytes("`r`n0`r`n`r`n")
+        $decoded = [Text.Encoding]::UTF8.GetString((ConvertFrom-ChunkedHttpBytes -Bytes $chunk))
+        Assert-Equal $decoded $body
+    }
+
+    Write-Host ''
     Write-Host '== 脚本与界面静态检查 ==' -ForegroundColor Cyan
 
     Test-Case '所有 PowerShell 脚本语法解析通过' {
@@ -396,7 +506,7 @@ console.log('ok ' + cases.length);
     }
 
     Test-Case '需要中文的脚本保留 UTF-8 BOM' {
-        foreach ($relative in @('launcher.ps1', 'app\GuardApp.ps1', 'modules\GitHub.ps1', 'tests\run-tests.ps1')) {
+        foreach ($relative in @('launcher.ps1', 'app\GuardApp.ps1', 'modules\GitHub.ps1', 'modules\ProxyFailover.ps1', 'tests\run-tests.ps1')) {
             $path = Join-Path $Root $relative
             $bytes = [IO.File]::ReadAllBytes($path)
             $bom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
@@ -446,6 +556,8 @@ console.log('ok ' + cases.length);
         Assert-True ($launcherText.Contains('Invoke-CurlBatch')) 'launcher 缺少并行探测'
         Assert-True ($launcherText.Contains('--ssl-no-revoke')) 'curl 未禁用吊销检查以兼容系统证书状态'
         Assert-True ($launcherText.Contains('Get-TimestampAgeSeconds')) 'launcher 缺少缓存年龄判断'
+        Assert-True ($launcherText.Contains('Invoke-ProxyFailover')) 'launcher 缺少代理自动容错'
+        Assert-True ($appText.Contains('-EnsureProxy')) 'GuardApp 状态刷新未触发代理容错'
     }
 
     Test-Case 'WPF 能正常加载 ui.xaml' {

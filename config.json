@@ -10,11 +10,14 @@
                  },
     "proxy":  {
                   "url":  "http://127.0.0.1:15236",
-                  "socksUrl":  "socks5://127.0.0.1:15235"
+                  "socksUrl":  ""
               },
     "routing":  {
                     "pacPort":  15238,
                     "directDomains":  [
+                                          "api.kimi.com",
+                                          "www.kimi.com",
+                                          "api.moonshot.cn",
                                           "kimi.com",
                                           "moonshot.cn",
                                           "moonshotai.cn",
@@ -85,5 +88,22 @@
                                          "--accept-lang=en-US,en",
                                          "--lang=en-US"
                                      ]
-               }
+               },
+    "failover":  {
+                     "enabled":  true,
+                     "requireRegionMatch":  true,
+                     "allowRegionMismatch":  false,
+                     "clashAutoSelect":  true,
+                     "probeTimeoutSec":  4,
+                     "throttleSeconds":  15,
+                     "watchIntervalMinutes":  2,
+                     "preferTools":  [
+                                         "Veee",
+                                         "Clash Verge"
+                                     ],
+                     "clashRegionNodePattern":  "洛杉磯|洛杉矶|Los Angeles|California|加州|美国|美國|\\bUS\\b|United States",
+                     "extraCandidates":  [
+
+                                         ]
+                 }
 }

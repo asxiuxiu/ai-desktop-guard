@@ -1,6 +1,6 @@
-# AI 环境守卫 · Veee / Claude / Codex
+# AI 环境守卫 · 代理容错 / Claude / Codex
 
-一个 Windows 桌面应用，把 **Veee 智能分流**、**Claude 桌面端** 和 **Codex 桌面端**（Microsoft Store / MSIX 版本）的环境管理整合到一个入口。
+一个 Windows 桌面应用，把 **多代理自动容错**、**Veee 智能分流**、**Claude 桌面端** 和 **Codex 桌面端**（Microsoft Store / MSIX 版本）的环境管理整合到一个入口。
 
 界面是浅色扁平卡片风格，包含启动台、智能分流、环境体检、防护设置和运行日志五个页面。桌面只需要一个「AI 环境守卫」图标。
 
@@ -55,7 +55,7 @@ macOS 移植分析见 [`docs/macos.md`](docs/macos.md)。
 
 ### 实现方式与边界
 
-完整规则由本机 **PAC（代理自动配置）**执行，并同步用户级 `NO_PROXY` / `no_proxy`。核心域名与后缀同时写入 Windows `ProxyOverride` 和应用启动参数作为兜底。完整名单不直接塞进注册表，避免 WinINet 对超长绕过字符串的容量限制。
+完整规则由本机 **PAC（代理自动配置）**执行，并同步用户级 `NO_PROXY`。PAC 携带完整国内外名单；`NO_PROXY` 只写本机地址、核心直连域名（含 `api.kimi.com` 等）、自定义域名和国内后缀，作为命令行工具的兜底，避免接近 Windows 环境变量长度上限。核心域名与后缀同时写入 Windows `ProxyOverride` 和应用启动参数作为兜底。完整名单不直接塞进注册表，避免 WinINet 对超长绕过字符串的容量限制。
 
 - PAC 服务只监听 `127.0.0.1:15238`，仅提供 `proxy.pac` 与健康检查，**不转发网络流量、不需要管理员权限、不向局域网开放**。
 - 对遵循 Windows 系统代理或 `NO_PROXY` 的应用有效；硬编码其他代理或忽略系统代理的软件不受控制。
@@ -79,7 +79,29 @@ macOS 移植分析见 [`docs/macos.md`](docs/macos.md)。
 
 GitHub 状态与测试位于 `state\github-test.json`。SSH 返回“successfully authenticated, but GitHub does not provide shell access”是成功，GitHub 本身不提供交互 shell。
 
-## 三、Claude / Codex 启动策略
+## 三、代理自动容错（不绑定 Veee 或端口）
+
+不写死代理软件和端口：每次巡检都会动态发现本机回环代理候选，包括当前 `config.json`、用户环境变量、Windows 系统代理、Clash Verge 配置中的 `mixed-port/port`、代理类进程当前监听的端口，以及此前自动发现并缓存的端点；已知候选都不可用时，会再探测其他本机回环监听端口，换 VPN 工具或改端口无需手工改配置。
+
+- 每个候选都通过 `curl.exe` 真实请求出口 IP 接口，校验国家/州省是否匹配可信地区（默认 `US` + `California`），避免把香港/其他地区节点误当后备。
+- 当前代理健康且地区匹配时保持粘滞；需要切换时优先 `preferTools` 顺序（默认 `Veee`、`Clash Verge`），再按延迟排序。
+- **Clash Verge 后备**：没有地区匹配的可用代理但 Clash 控制器可达时，通过命名管道 `\\.\pipe\verge-mihomo`（或 `external-controller`）在 `Proxy` 等选择组里挑选洛杉矶节点，测延迟后切换并复验出口地区；全部失败会恢复原节点。相关配置：`failover.clashAutoSelect`、`failover.clashRegionNodePattern`。
+- **全挂直连兜底**：所有候选都不可达/不符合地区时，清空用户级 `HTTP_PROXY/HTTPS_PROXY/ALL_PROXY`、关闭 WinINET 系统代理和 PAC、恢复 GitHub 优化前配置并清除指向本机回环的死 Git 代理。此时 Kimi Code（`api.kimi.com`）和国内服务直接可用，守卫界面显示「直连兜底」。任一代理恢复后自动写回配置、系统代理/PAC、GitHub 优化并复验。
+- 只接受 `http://127.0.0.1:*` / `localhost` 形式的本机 HTTP 代理，不把流量转发到外部设备。
+- 触发时机：守卫界面状态刷新（`-EnsureProxy`）、启动 Claude/Codex 前、环境体检前，以及每 2 分钟运行一次的计划任务 `AI-Desktop-Guard-ProxyFailover`。
+- 状态与备份：`state\proxy-failover.json`（当前模式/候选实测/切换记录）、`state\proxy-failover-backup.json`（首次接管前的用户代理变量与系统代理备份）。`failover` 配置段可调整 `enabled`、`requireRegionMatch`、`allowRegionMismatch`、`probeTimeoutSec`、`watchIntervalMinutes`、`preferTools`、`extraCandidates` 等。
+
+常用命令：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File launcher.ps1 -Action proxy-ensure -NonInteractive   # 立即巡检并自动切换/兜底
+powershell -NoProfile -ExecutionPolicy Bypass -File launcher.ps1 -Action proxy-status                    # 查看候选实测与当前状态
+powershell -NoProfile -ExecutionPolicy Bypass -File launcher.ps1 -Action proxy-restore                   # 恢复首次接管前的代理配置
+powershell -NoProfile -ExecutionPolicy Bypass -File launcher.ps1 -Action proxy-watch-install             # 安装每 2 分钟自动巡检任务
+powershell -NoProfile -ExecutionPolicy Bypass -File launcher.ps1 -Action proxy-watch-remove              # 移除自动巡检任务
+```
+
+## 四、Claude / Codex 启动策略
 
 点「启动」后会执行实时体检：
 
@@ -113,7 +135,7 @@ GitHub 状态与测试位于 `state\github-test.json`。SSH 返回“successfull
 
 Claude 与 Codex 使用同一套代理及隐私参数。启用智能分流后，直连名单也会注入两个应用的 Chromium 绕过参数。
 
-## 四、防护设置
+## 五、防护设置
 
 ### 网络锁（可选，默认不开）
 
@@ -134,7 +156,7 @@ Claude 与 Codex 使用同一套代理及隐私参数。启用智能分流后，
 
 首次对齐前会备份到 `state\system-backup.json`，「恢复原设置」可以还原。
 
-## 五、目录结构
+## 六、目录结构
 
 ```text
 AI-Desktop-Guard\
@@ -146,11 +168,12 @@ AI-Desktop-Guard\
 ├─ launcher.ps1             体检、启动、分流、地区策略与系统设置
 ├─ modules\
 │  ├─ GitHub.ps1            Git 全局配置、SSH 443 优化、测试与恢复
+│  ├─ ProxyFailover.ps1     通用代理发现、实测、Clash 切节点与直连兜底
 │  └─ PacServer.ps1         仅监听本机回环的 PAC 规则服务
 ├─ rules\                   国内、海外与后缀精选规则及来源说明
 ├─ tests\
 │  └─ run-tests.ps1         零依赖自动化自测，不修改系统与网络
-├─ config.json              期望地区、Veee 端口、直连名单、启动参数
+├─ config.json              期望地区、代理端口、直连名单、容错策略、启动参数
 ├─ launcher.cmd             命令行菜单（后备）
 ├─ bin\                     命令行快捷入口（后备）
 ├─ docs\macos.md            macOS 移植说明
@@ -163,11 +186,13 @@ AI-Desktop-Guard\
    ├─ pac-server.json       PAC 服务进程信息
    ├─ github-backup.json    GitHub 优化前的 Git 与 SSH 配置
    ├─ github-test.json      最近一次 GitHub HTTPS / SSH 测试
+   ├─ proxy-failover.json   自动容错状态与候选实测结果
+   ├─ proxy-failover-backup.json 首次接管前的代理配置备份
    ├─ system-backup.json    系统设置原始备份
    └─ probe-cache.json      环境探测缓存
 ```
 
-## 六、换一台 Windows 电脑部署
+## 七、换一台 Windows 电脑部署
 
 ```powershell
 git clone git@github.com:asxiuxiu/ai-desktop-guard.git "$env:USERPROFILE\AI-Desktop-Guard"
@@ -182,7 +207,7 @@ cd "$env:USERPROFILE\AI-Desktop-Guard"
 
 `state\` 与 `logs\` 会自动创建，不要从旧机器复制；可信地区和原始系统设置都应该在新机器上重新记录。
 
-## 七、命令行后备
+## 八、命令行后备
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File launcher.ps1 -Action doctor
@@ -197,9 +222,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File launcher.ps1 -Action github-
 powershell -NoProfile -ExecutionPolicy Bypass -File launcher.ps1 -Action github-restore
 ```
 
-完整动作：`menu` `launch` `doctor` `status` `align` `restore` `lock-install` `lock-remove` `trust-region` `route-enable` `route-disable` `route-add` `route-remove` `route-test` `proxy-save` `github-optimize` `github-test` `github-restore` `logs` `install-shortcuts` `open-config`。
+完整动作：`menu` `launch` `doctor` `status` `align` `restore` `lock-install` `lock-remove` `trust-region` `route-enable` `route-disable` `route-add` `route-remove` `route-test` `proxy-save` `proxy-ensure` `proxy-status` `proxy-restore` `proxy-watch-install` `proxy-watch-remove` `github-optimize` `github-test` `github-restore` `logs` `install-shortcuts` `open-config`。
 
-## 八、自动化测试
+## 九、自动化测试
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\run-tests.ps1
@@ -217,7 +242,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\run-tests.ps1
 
 真实链路仍由 `launcher.ps1 -Action route-test` 和 `-Action github-test` 验证。
 
-## 九、常见问题
+## 十、常见问题
 
 **Kimi 仍然走代理？**
 
