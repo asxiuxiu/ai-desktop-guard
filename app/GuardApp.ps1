@@ -26,6 +26,7 @@ $RootDir = Split-Path -Parent $AppDir
 $Launcher = Join-Path $RootDir 'launcher.ps1'
 $ConfigPath = Join-Path $RootDir 'config.json'
 $LogPath = Join-Path $RootDir 'logs\guard.jsonl'
+$LastStatusPath = Join-Path $RootDir 'state\last-status.json'
 $IconPath = Join-Path $AppDir 'aiguard.ico'
 $XamlPath = Join-Path $AppDir 'ui.xaml'
 $script:Status = $null
@@ -401,6 +402,19 @@ function Set-Busy([bool]$Busy, [string]$Text = '') {
     if ($Busy -and $Text) { Set-Text $ui.StatusText $Text }
     if (-not $Busy) { $ui.StatusPulse.Opacity = 0 }
 }
+function Stop-QuietJob {
+    if ($script:Job -and $script:Job.Quiet) {
+        try {
+            if (-not $script:Job.Proc.HasExited) {
+                Start-Process -FilePath 'taskkill.exe' -ArgumentList "/PID $($script:Job.Proc.Id) /T /F" -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
+            }
+        } catch { }
+        try { if (-not $script:Job.Proc.HasExited) { $script:Job.Proc.Kill() } } catch { }
+        if ($script:Job.StatusFile) { Remove-Item $script:Job.StatusFile -Force -ErrorAction SilentlyContinue }
+        $script:Job = $null
+        if ($script:Status) { try { Set-Text $ui.LastScanText ([datetime]::Parse($script:Status.generatedAt).ToString('HH:mm:ss')) } catch { } }
+    }
+}
 function Start-Launcher {
     param([string]$ArgLine, [string]$Kind, [string]$App = '', [switch]$Elevated, [string]$StatusFile = '')
     if ($script:Job) { return $false }
@@ -423,13 +437,30 @@ function Get-LogTailText([int]$Count = 4) {
         return $out -join "`n"
     } catch { return '' }
 }
-function Start-StatusRefresh([int]$MaxAge = 45) {
-    if ($script:Job) { return }
+function Save-StatusSnapshot($Status) {
+    try {
+        $json = $Status | ConvertTo-Json -Depth 8 -Compress
+        [IO.File]::WriteAllText($LastStatusPath, $json, (New-Object Text.UTF8Encoding $false))
+    } catch { Trace $_.Exception.ToString() }
+}
+function Load-StatusSnapshot {
+    try {
+        if (-not (Test-Path $LastStatusPath)) { return $null }
+        return ([IO.File]::ReadAllText($LastStatusPath, [Text.Encoding]::UTF8) | ConvertFrom-Json)
+    } catch { return $null }
+}
+function Start-StatusRefresh([int]$MaxAge = 45, [switch]$Quiet) {
+    if ($script:Job) {
+        if ($script:Job.Quiet -and -not $Quiet) { Stop-QuietJob } else { return }
+    }
     $file = Join-Path $env:TEMP ('aiguard-status-' + [guid]::NewGuid().ToString('N') + '.json')
-    Set-Busy $true '正在检测环境…'
+    if ($Quiet -and $script:Status) { Set-Text $ui.LastScanText '正在后台刷新…' }
+    else { Set-Busy $true '正在检测环境…' }
     [void](Start-Launcher -ArgLine "-Action status -StatusFile `"$file`" -NonInteractive -MaxAge $MaxAge" -Kind status -StatusFile $file)
+    if ($script:Job) { $script:Job | Add-Member -NotePropertyName Quiet -NotePropertyValue ([bool]$Quiet) -Force }
 }
 function Start-Launch([string]$Key, [switch]$CloseRunning, [switch]$AcceptNewRegion) {
+    if ($script:Job -and $script:Job.Quiet) { Stop-QuietJob }
     if ($script:Job) { return }
     $args = "-Action launch -App $Key -NonInteractive"
     if ($CloseRunning) { $args += ' -CloseRunning' }
@@ -438,6 +469,7 @@ function Start-Launch([string]$Key, [switch]$CloseRunning, [switch]$AcceptNewReg
 }
 function Start-Action {
     param([string]$Action, [string]$Label, [string]$ExtraArgs = '', [switch]$Elevated, [string]$Kind = 'action', [string]$StatusFile = '')
+    if ($script:Job -and $script:Job.Quiet) { Stop-QuietJob }
     if ($script:Job) { return }
     Set-Busy $true $Label
     [void](Start-Launcher -ArgLine "-Action $Action -NonInteractive -Force $ExtraArgs" -Kind $Kind -App $Action -Elevated:$Elevated -StatusFile $StatusFile)
@@ -449,14 +481,24 @@ function Complete-Job {
     if ($job.Kind -eq 'status') {
         $ok = $false
         if ($job.StatusFile -and (Test-Path $job.StatusFile)) {
-            try { Apply-Status ([IO.File]::ReadAllText($job.StatusFile, [Text.Encoding]::UTF8) | ConvertFrom-Json); $ok = $true } catch { Trace $_.Exception.ToString() }
+            try {
+                $fresh = [IO.File]::ReadAllText($job.StatusFile, [Text.Encoding]::UTF8) | ConvertFrom-Json
+                Apply-Status $fresh; Save-StatusSnapshot $fresh; $ok = $true
+                Trace ("status applied (quiet=$($job.Quiet))")
+            } catch { Trace $_.Exception.ToString() }
             Remove-Item $job.StatusFile -Force -ErrorAction SilentlyContinue
         }
-        if (-not $ok) { Show-Toast '读取环境状态失败' 'fail'; Set-Text $ui.StatusText '检测失败' }
+        if (-not $ok) {
+            if ($job.Quiet -and $script:Status) {
+                try { Set-Text $ui.LastScanText ([datetime]::Parse($script:Status.generatedAt).ToString('HH:mm:ss')) } catch { }
+            } else {
+                Show-Toast '读取环境状态失败' 'fail'; Set-Text $ui.StatusText '检测失败'
+            }
+        }
         return
     }
     if ($job.Kind -eq 'launch') {
-        if ($code -eq 0) { Show-Toast "$(if ($job.App -eq 'claude') { 'Claude' } else { 'Codex' }) 已启动，地区策略与分流已生效" 'ok'; Start-StatusRefresh 600 }
+        if ($code -eq 0) { Show-Toast "$(if ($job.App -eq 'claude') { 'Claude' } else { 'Codex' }) 已启动，地区策略与分流已生效" 'ok'; Start-StatusRefresh 600 -Quiet }
         else {
             $reason = switch ($code) { 2 { '体检存在阻断项。' } 3 { '地区变化或重启操作尚未确认。' } 4 { '应用未能启动，请查看日志。' } default { '启动器返回异常状态。' } }
             Show-Message '启动未完成' "$reason`n`n最近记录：`n$tail"
@@ -473,7 +515,7 @@ function Complete-Job {
             Remove-Item $job.StatusFile -Force -ErrorAction SilentlyContinue
         }
         if ($code -ne 0 -and -not (Test-Path $job.StatusFile)) { Show-Message '分流测试未完成' "返回代码 $code`n`n$tail" }
-        Start-StatusRefresh 600; return
+        Start-StatusRefresh 600 -Quiet; return
     }
     if ($job.Kind -eq 'github-test') {
         if ($job.StatusFile -and (Test-Path $job.StatusFile)) {
@@ -485,11 +527,11 @@ function Complete-Job {
             Remove-Item $job.StatusFile -Force -ErrorAction SilentlyContinue
         }
         if ($code -ne 0 -and -not $job.StatusFile) { Show-Message 'GitHub 测试未完成' "返回代码 $code`n`n$tail" }
-        Start-StatusRefresh 600; return
+        Start-StatusRefresh 600 -Quiet; return
     }
     $labels = @{ align = '系统对齐'; restore = '恢复系统'; 'lock-install' = '网络锁'; 'lock-remove' = '移除网络锁'; 'trust-region' = '记录可信地区'; 'trust-ip' = '记录可信地区'; 'route-enable' = '智能分流'; 'route-disable' = '关闭分流'; 'route-add' = '添加域名'; 'route-remove' = '移除域名'; 'proxy-save' = '保存代理端口'; 'github-restore' = '恢复 GitHub 配置' }
     $name = $labels[$job.App]
-    if ($code -eq 0) { Show-Toast "$name 已完成" 'ok'; Start-StatusRefresh 600 }
+    if ($code -eq 0) { Show-Toast "$name 已完成" 'ok'; Start-StatusRefresh 600 -Quiet }
     else { Show-Message "$name 未完成" "返回代码 $code。`n`n最近记录：`n$tail" }
 }
 $script:Timer.Add_Tick({ if ($script:Job) { Complete-Job } }); $script:Timer.Start()
@@ -527,7 +569,7 @@ function Refresh-Logs {
 }
 
 function Invoke-LaunchFlow([string]$Key) {
-    if ($script:Job) { return }
+    if ($script:Job -and -not $script:Job.Quiet) { return }
     $status = $script:Status; if (-not $status) { Show-Toast '还在读取环境状态，请稍候' 'warn'; return }
     $app = $status.apps.$Key; $name = if ($Key -eq 'claude') { 'Claude' } else { 'Codex' }
     if (-not $app.installed) { Show-Message "找不到 $name" '请确认 Microsoft Store 版本已经安装。'; return }
@@ -616,12 +658,12 @@ $win.Add_KeyDown({ param($s, $e) if ($e.Key -eq 'Escape' -and $ui.Overlay.Visibi
 $ui.DomainInput.Add_KeyDown({ param($s, $e) if ($e.Key -eq 'Return') { $ui.BtnDomainAdd.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) } })
 
 $autoTimer = New-Object System.Windows.Threading.DispatcherTimer; $autoTimer.Interval = [TimeSpan]::FromSeconds(300)
-$autoTimer.Add_Tick({ if (-not $script:Job -and -not $script:Busy) { Start-StatusRefresh 240 } }); $autoTimer.Start()
+$autoTimer.Add_Tick({ if (-not $script:Job -and -not $script:Busy) { Start-StatusRefresh 240 -Quiet } }); $autoTimer.Start()
 $win.Add_Activated({
     if (-not $script:Booted -or $script:Job -or $script:Busy) { return }
     $stale = $true
-    if ($script:Status) { try { $stale = ((Get-Date) - [datetime]::Parse($script:Status.generatedAt)).TotalSeconds -gt 90 } catch { } }
-    if ($stale) { Start-StatusRefresh 30 }
+    if ($script:Status) { try { $stale = ((Get-Date) - [datetime]::Parse($script:Status.generatedAt)).TotalSeconds -gt 120 } catch { } }
+    if ($stale) { Start-StatusRefresh 30 -Quiet }
 })
 $win.Add_Loaded({
     Show-Page $StartPage; Fade-In $ui.WindowRoot 320
@@ -630,9 +672,28 @@ $win.Add_Loaded({
         $file = Join-Path $env:TEMP ('aiguard-capture-' + [guid]::NewGuid().ToString('N') + '.json')
         $args = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Action status -StatusFile "{1}" -NonInteractive -MaxAge {2}' -f $Launcher, $file, $(if ($SyncStatus) { 0 } else { 45 })
         [void](Start-Process powershell.exe -ArgumentList $args -WindowStyle Hidden -PassThru -Wait)
-        if (Test-Path $file) { try { Apply-Status ([IO.File]::ReadAllText($file, [Text.Encoding]::UTF8) | ConvertFrom-Json) } catch { Trace $_.Exception.ToString() }; Remove-Item $file -Force -ErrorAction SilentlyContinue }
+        if (Test-Path $file) {
+            try {
+                $captured = [IO.File]::ReadAllText($file, [Text.Encoding]::UTF8) | ConvertFrom-Json
+                Apply-Status $captured
+                if ($SyncStatus) { Save-StatusSnapshot $captured }
+            } catch { Trace $_.Exception.ToString() }
+            Remove-Item $file -Force -ErrorAction SilentlyContinue
+        }
         Set-Busy $false; if ($script:Status) { Apply-Header $script:Status }
-    } else { Start-StatusRefresh 45 }
+    } else {
+        $snapshot = Load-StatusSnapshot
+        if ($snapshot) {
+            Apply-Status $snapshot
+            $fresh = $false
+            try { $fresh = ((Get-Date) - [datetime]::Parse($snapshot.generatedAt)).TotalSeconds -lt 60 } catch { }
+            Trace ("snapshot applied (fresh=$fresh)")
+            if (-not $fresh) { Start-StatusRefresh 45 -Quiet }
+        } else {
+            Trace 'no snapshot, full refresh'
+            Start-StatusRefresh 45
+        }
+    }
     $script:Booted = $true
 })
 if ($CaptureTo) {

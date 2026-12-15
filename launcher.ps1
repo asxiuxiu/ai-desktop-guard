@@ -261,17 +261,29 @@ function Get-RuleFileDomains {
     return @([IO.File]::ReadAllLines($path, [Text.Encoding]::UTF8) | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ -and -not $_.StartsWith('#') } | Sort-Object -Unique)
 }
 
-function Get-DirectSuffixes { return @(Get-RuleFileDomains 'cn-suffixes.txt') }
-function Get-ProxyDomains { return @(Get-RuleFileDomains 'proxy.txt') }
+function Get-DirectSuffixes {
+    if ($null -eq $script:DirectSuffixesCache) { $script:DirectSuffixesCache = @(Get-RuleFileDomains 'cn-suffixes.txt') }
+    return $script:DirectSuffixesCache
+}
+function Get-ProxyDomains {
+    if ($null -eq $script:ProxyDomainsCache) { $script:ProxyDomainsCache = @(Get-RuleFileDomains 'proxy.txt') }
+    return $script:ProxyDomainsCache
+}
 
 function Get-DirectDomains {
+    $key = (@($script:Config.routing.directDomains) + '|' + @($script:Config.routing.customDomains)) -join ','
+    if ($script:DirectDomainsCacheKey -eq $key -and $script:DirectDomainsCache) { return $script:DirectDomainsCache }
     $domains = @(Get-RuleFileDomains 'cn-direct.txt')
     if ($script:Config.routing) {
         $domains += @($script:Config.routing.directDomains)
         $domains += @($script:Config.routing.customDomains)
     }
-    $proxyDomains = @(Get-ProxyDomains)
-    return @($domains | Where-Object { $_ -and $proxyDomains -notcontains $_ } | ForEach-Object { Normalize-Domain $_ } | Sort-Object -Unique)
+    $proxySet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($item in @(Get-ProxyDomains)) { [void]$proxySet.Add($item) }
+    $result = @($domains | Where-Object { $_ -and -not $proxySet.Contains($_) } | ForEach-Object { Normalize-Domain $_ } | Sort-Object -Unique)
+    $script:DirectDomainsCacheKey = $key
+    $script:DirectDomainsCache = $result
+    return $result
 }
 
 function Get-AppBypassRules {
@@ -542,12 +554,13 @@ function Invoke-CurlText {
         [switch]$Direct,
         [switch]$Follow,
         [switch]$HeadersOnly,
-        [int]$TimeoutSec = 25
+        [int]$TimeoutSec = 10,
+        [int]$ConnectTimeoutSec = 6
     )
     if (-not (Test-Path $script:Curl)) {
         throw "curl.exe 不存在：$script:Curl"
     }
-    $curlArgs = @('-sS', '--max-time', "$TimeoutSec")
+    $curlArgs = @('-sS', '--ssl-no-revoke', '--connect-timeout', "$ConnectTimeoutSec", '--max-time', "$TimeoutSec")
     if ($Follow) { $curlArgs += '-L' }
     if ($HeadersOnly) { $curlArgs += '-I' }
     if ($Direct) {
@@ -571,13 +584,125 @@ function Invoke-CurlText {
     return [string]$out
 }
 
-function Get-IpInfo {
-    param([string]$Proxy, [switch]$Direct)
+function ConvertTo-CurlArgument {
+    param([string]$Value)
+    if ($Value -notmatch '[\s"]') { return $Value }
+    return '"' + ($Value -replace '"', '\"') + '"'
+}
 
-    $raw = Invoke-CurlText -Url 'https://ipinfo.io/json' -Proxy $Proxy -Direct:$Direct
-    if ($raw) {
+function Invoke-CurlBatch {
+    param([object[]]$Requests)
+    $pending = New-Object System.Collections.ArrayList
+    foreach ($req in $Requests) {
+        $timeout = if ($req.TimeoutSec) { [int]$req.TimeoutSec } else { 10 }
+        $connect = if ($req.ConnectTimeoutSec) { [int]$req.ConnectTimeoutSec } else { 6 }
+        $curlArgs = @('-sS', '--ssl-no-revoke', '--connect-timeout', "$connect", '--max-time', "$timeout")
+        if ($req.Follow) { $curlArgs += '-L' }
+        if ($req.HeadersOnly) { $curlArgs += '-I' }
+        if ($req.Direct) { $curlArgs += @('--noproxy', '*') }
+        elseif ($req.Proxy) { $curlArgs += @('--proxy', $req.Proxy) }
+        $curlArgs += $req.Url
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $script:Curl
+        $psi.Arguments = (@($curlArgs | ForEach-Object { ConvertTo-CurlArgument ([string]$_) }) -join ' ')
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+        $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
         try {
-            $j = $raw | ConvertFrom-Json
+            $process = [System.Diagnostics.Process]::Start($psi)
+            [void]$pending.Add([pscustomobject]@{
+                Id      = [string]$req.Id
+                Process = $process
+                Output  = $process.StandardOutput.ReadToEndAsync()
+                WaitMs  = ($timeout + 3) * 1000
+            })
+        } catch { }
+    }
+    $result = @{}
+    foreach ($item in $pending) {
+        try {
+            if (-not $item.Process.WaitForExit($item.WaitMs)) {
+                try { $item.Process.Kill() } catch { }
+            }
+            $result[$item.Id] = $item.Output.GetAwaiter().GetResult()
+        } catch {
+            $result[$item.Id] = $null
+        } finally {
+            try { $item.Process.Dispose() } catch { }
+        }
+    }
+    return $result
+}
+
+function Start-CurlRequest {
+    param(
+        [string]$Url,
+        [string]$Proxy,
+        [switch]$Direct,
+        [switch]$Follow,
+        [switch]$HeadersOnly,
+        [string]$Tag = '',
+        [int]$TimeoutSec = 9,
+        [int]$ConnectTimeoutSec = 6
+    )
+    $curlArgs = @('-sS', '--ssl-no-revoke', '--connect-timeout', "$ConnectTimeoutSec", '--max-time', "$TimeoutSec")
+    if ($Follow) { $curlArgs += '-L' }
+    if ($HeadersOnly) { $curlArgs += '-I' }
+    if ($Direct) { $curlArgs += @('--noproxy', '*') }
+    elseif ($Proxy) { $curlArgs += @('--proxy', $Proxy) }
+    $curlArgs += $Url
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $script:Curl
+    $psi.Arguments = (@($curlArgs | ForEach-Object { ConvertTo-CurlArgument ([string]$_) }) -join ' ')
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $process = [System.Diagnostics.Process]::Start($psi)
+    [void]$process.StandardError.ReadToEndAsync()
+    return [pscustomobject]@{
+        Tag     = $Tag
+        Process = $process
+        Output  = $process.StandardOutput.ReadToEndAsync()
+    }
+}
+
+function Read-CurlRequest {
+    param($Request)
+    try {
+        return $Request.Output.GetAwaiter().GetResult()
+    } catch {
+        return $null
+    }
+}
+
+function Stop-CurlRequest {
+    param($Request)
+    try {
+        if (-not $Request.Process.HasExited) { $Request.Process.Kill() }
+    } catch { }
+    try { $Request.Process.Dispose() } catch { }
+}
+
+function Get-IpEndpoints {
+    return @(
+        [pscustomobject]@{ Source = 'ipwho'; Url = 'https://ipwho.is/' },
+        [pscustomobject]@{ Source = 'ipapi'; Url = 'https://ipapi.co/json/' },
+        [pscustomobject]@{ Source = 'ipinfo'; Url = 'https://ipinfo.io/json' }
+    )
+}
+
+function ConvertFrom-IpResponse {
+    param([string]$Source, [string]$Raw)
+    if (-not $Raw) { return $null }
+    try { $j = $Raw | ConvertFrom-Json } catch { return $null }
+    switch ($Source) {
+        'ipinfo' {
             if ($j.ip -and $j.country) {
                 return [pscustomobject]@{
                     Ip          = $j.ip
@@ -590,13 +715,8 @@ function Get-IpInfo {
                     Source      = 'ipinfo'
                 }
             }
-        } catch { }
-    }
-
-    $raw = Invoke-CurlText -Url 'https://ipwho.is/' -Proxy $Proxy -Direct:$Direct
-    if ($raw) {
-        try {
-            $j = $raw | ConvertFrom-Json
+        }
+        'ipwho' {
             if ($j.success -and $j.ip) {
                 return [pscustomobject]@{
                     Ip          = $j.ip
@@ -609,13 +729,8 @@ function Get-IpInfo {
                     Source      = 'ipwho'
                 }
             }
-        } catch { }
-    }
-
-    $raw = Invoke-CurlText -Url 'https://ipapi.co/json/' -Proxy $Proxy -Direct:$Direct
-    if ($raw) {
-        try {
-            $j = $raw | ConvertFrom-Json
+        }
+        'ipapi' {
             if ($j.ip) {
                 return [pscustomobject]@{
                     Ip          = $j.ip
@@ -628,30 +743,40 @@ function Get-IpInfo {
                     Source      = 'ipapi'
                 }
             }
-        } catch { }
+        }
     }
-
     return $null
 }
 
-function Get-FraudInfo {
-    param([string]$Ip, [string]$Proxy)
+function Get-IpInfo {
+    param([string]$Proxy, [switch]$Direct, [string]$Preferred)
+
+    $endpoints = @(Get-IpEndpoints)
+    if ($Preferred) {
+        $endpoints = @($endpoints | Where-Object { $_.Source -eq $Preferred }) + @($endpoints | Where-Object { $_.Source -ne $Preferred })
+    }
+    foreach ($endpoint in $endpoints) {
+        $raw = Invoke-CurlText -Url $endpoint.Url -Proxy $Proxy -Direct:$Direct -TimeoutSec 9 -ConnectTimeoutSec 6
+        $parsed = ConvertFrom-IpResponse -Source $endpoint.Source -Raw $raw
+        if ($parsed) { return $parsed }
+    }
+    return $null
+}
+
+function ConvertFrom-FraudResponses {
+    param([string]$Scamalytics, [string]$IpApiRaw)
     $result = [pscustomobject]@{
         Score     = $null
         Hosting   = $null
         ProxyFlag = $null
         Isp       = $null
     }
-
-    $html = Invoke-CurlText -Url ("https://scamalytics.com/ip/{0}" -f $Ip) -Proxy $Proxy
-    if ($html -and $html -match 'Fraud Score:\s*(\d+)') {
+    if ($Scamalytics -and $Scamalytics -match 'Fraud Score:\s*(\d+)') {
         $result.Score = [int]$Matches[1]
     }
-
-    $raw = Invoke-CurlText -Url ("http://ip-api.com/json/{0}?fields=status,countryCode,proxy,hosting,isp,org" -f $Ip) -Proxy $Proxy
-    if ($raw) {
+    if ($IpApiRaw) {
         try {
-            $j = $raw | ConvertFrom-Json
+            $j = $IpApiRaw | ConvertFrom-Json
             if ($j.status -eq 'success') {
                 $result.Hosting = [bool]$j.hosting
                 $result.ProxyFlag = [bool]$j.proxy
@@ -659,16 +784,23 @@ function Get-FraudInfo {
             }
         } catch { }
     }
-
     return $result
 }
 
-function Get-DnsInfo {
-    param([string]$Proxy)
-    $raw = Invoke-CurlText -Url 'https://edns.ip-api.com/json' -Proxy $Proxy -Follow
-    if (-not $raw) { return $null }
+function Get-FraudInfo {
+    param([string]$Ip, [string]$Proxy)
+    $batch = Invoke-CurlBatch -Requests @(
+        [pscustomobject]@{ Id = 'scam'; Url = ("https://scamalytics.com/ip/{0}" -f $Ip); Proxy = $Proxy; TimeoutSec = 10 },
+        [pscustomobject]@{ Id = 'ipapi'; Url = ("http://ip-api.com/json/{0}?fields=status,countryCode,proxy,hosting,isp,org" -f $Ip); Proxy = $Proxy; TimeoutSec = 8 }
+    )
+    return ConvertFrom-FraudResponses -Scamalytics $batch['scam'] -IpApiRaw $batch['ipapi']
+}
+
+function ConvertFrom-DnsResponse {
+    param([string]$Raw)
+    if (-not $Raw) { return $null }
     try {
-        $j = $raw | ConvertFrom-Json
+        $j = $Raw | ConvertFrom-Json
         if ($j.dns) {
             return [pscustomobject]@{
                 Ip  = $j.dns.ip
@@ -679,20 +811,33 @@ function Get-DnsInfo {
     return $null
 }
 
+function Get-DnsInfo {
+    param([string]$Proxy)
+    $raw = Invoke-CurlText -Url 'https://edns.ip-api.com/json' -Proxy $Proxy -Follow -TimeoutSec 10
+    return ConvertFrom-DnsResponse -Raw $raw
+}
+
+function ConvertFrom-DateHeader {
+    param([string]$Headers)
+    if (-not $Headers) { return $null }
+    $line = ($Headers -split "`r?`n" | Where-Object { $_ -match '^Date:' } | Select-Object -First 1)
+    if (-not $line) { return $null }
+    $value = ($line -replace '^Date:\s*', '').Trim()
+    try {
+        $server = [DateTimeOffset]::Parse($value, [Globalization.CultureInfo]::InvariantCulture)
+        return [int][math]::Round(($server - [DateTimeOffset]::UtcNow).TotalSeconds)
+    } catch {
+        return $null
+    }
+}
+
 function Get-ClockSkew {
     param([string]$Proxy)
-    foreach ($url in @('https://ipinfo.io/json', 'https://ipwho.is/', 'https://www.cloudflare.com/')) {
-        $headers = Invoke-CurlText -Url $url -Proxy $Proxy -HeadersOnly
-        if (-not $headers) { continue }
-        $line = ($headers -split "`r?`n" | Where-Object { $_ -match '^Date:' } | Select-Object -First 1)
-        if (-not $line) { continue }
-        $value = ($line -replace '^Date:\s*', '').Trim()
-        try {
-            $server = [DateTimeOffset]::Parse($value, [Globalization.CultureInfo]::InvariantCulture)
-            return [int][math]::Round(($server - [DateTimeOffset]::UtcNow).TotalSeconds)
-        } catch { }
-    }
-    return $null
+    $headers = Invoke-CurlText -Url 'http://www.baidu.com/' -Direct -HeadersOnly -TimeoutSec 4 -ConnectTimeoutSec 3
+    $skew = ConvertFrom-DateHeader -Headers $headers
+    if ($null -ne $skew) { return $skew }
+    $headers = Invoke-CurlText -Url 'https://www.cloudflare.com/' -Direct -HeadersOnly -TimeoutSec 5 -ConnectTimeoutSec 4
+    return ConvertFrom-DateHeader -Headers $headers
 }
 
 # ---------------------------------------------------------------------------
@@ -853,33 +998,41 @@ function Build-LaunchArguments {
 # 启动前体检
 # ---------------------------------------------------------------------------
 
+function Get-TimestampAgeSeconds {
+    param([string]$Value)
+    if (-not $Value) { return $null }
+    try {
+        $age = ((Get-Date) - [datetime]::Parse($Value)).TotalSeconds
+        if ($age -ge 0) { return $age }
+    } catch { }
+    return $null
+}
+
 function Get-EnvironmentProbe {
     param([int]$MaxAge = 0)
 
     $cachePath = Join-Path $StateDir 'probe-cache.json'
-    if ($MaxAge -gt 0 -and (Test-Path $cachePath)) {
-        try {
-            $cached = [IO.File]::ReadAllText($cachePath, [Text.Encoding]::UTF8) | ConvertFrom-Json
-            if ($cached.At) {
-                $age = ((Get-Date) - [datetime]::Parse($cached.At)).TotalSeconds
-                if ($age -ge 0 -and $age -lt $MaxAge) {
-                    return [pscustomobject]@{
-                        ProxyOk = [bool]$cached.ProxyOk
-                        ProxyUrl = if ($cached.ProxyUrl) { $cached.ProxyUrl } else { [string]$script:Config.proxy.url }
-                        Ip      = $cached.Ip
-                        Fraud   = $cached.Fraud
-                        Dns     = $cached.Dns
-                        Skew    = $cached.Skew
-                        Direct  = $cached.Direct
-                        Cached  = $true
-                    }
-                }
-            }
-        } catch { }
+    $cached = $null
+    if (Test-Path $cachePath) {
+        try { $cached = [IO.File]::ReadAllText($cachePath, [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { $cached = $null }
+    }
+    $cacheAge = if ($cached) { Get-TimestampAgeSeconds ([string]$cached.At) } else { $null }
+    if ($MaxAge -gt 0 -and $null -ne $cacheAge -and $cacheAge -lt $MaxAge) {
+        return [pscustomobject]@{
+            ProxyOk  = [bool]$cached.ProxyOk
+            ProxyUrl = if ($cached.ProxyUrl) { $cached.ProxyUrl } else { [string]$script:Config.proxy.url }
+            Ip       = $cached.Ip
+            Fraud    = $cached.Fraud
+            Dns      = $cached.Dns
+            Skew     = $cached.Skew
+            Direct   = $cached.Direct
+            Cached   = $true
+        }
     }
 
     $proxyUrl = Resolve-ProxyUrl
     $proxyUri = [Uri]$proxyUrl
+    $preferredSource = if ($cached -and $cached.Ip -and $cached.Ip.Source) { [string]$cached.Ip.Source } else { 'ipwho' }
     $probe = [pscustomobject]@{
         ProxyOk = Test-TcpPort -HostName $proxyUri.Host -Port $proxyUri.Port -TimeoutMs 1800
         ProxyUrl = $proxyUrl
@@ -890,26 +1043,171 @@ function Get-EnvironmentProbe {
         Direct  = $null
         Cached  = $false
     }
-    if ($probe.ProxyOk) {
-        $probe.Ip = Get-IpInfo -Proxy $proxyUrl
-        if ($probe.Ip) {
-            $probe.Fraud = Get-FraudInfo -Ip $probe.Ip.Ip -Proxy $proxyUrl
-            $probe.Dns = Get-DnsInfo -Proxy $proxyUrl
-            $probe.Skew = Get-ClockSkew -Proxy $proxyUrl
+
+    $reuseDirect = $false
+    if ($cached -and $cached.Direct) {
+        $directStamp = if ($cached.DirectAt) { [string]$cached.DirectAt } else { [string]$cached.At }
+        $directAge = Get-TimestampAgeSeconds $directStamp
+        if ($null -ne $directAge -and $directAge -lt 300) {
+            $probe.Direct = $cached.Direct
+            $reuseDirect = $true
         }
     }
-    $probe.Direct = Get-IpInfo -Direct
+    $reuseDns = $false
+    if ($cached -and $cached.Dns -and ((-not $cached.ProxyUrl) -or [string]$cached.ProxyUrl -eq $proxyUrl)) {
+        $dnsStamp = if ($cached.DnsAt) { [string]$cached.DnsAt } else { [string]$cached.At }
+        $dnsAge = Get-TimestampAgeSeconds $dnsStamp
+        if ($null -ne $dnsAge -and $dnsAge -lt 1800) {
+            $probe.Dns = $cached.Dns
+            $reuseDns = $true
+        }
+    }
+
+    $endpointList = @(Get-IpEndpoints | Sort-Object @{ Expression = { if ($_.Source -eq $preferredSource) { 0 } else { 1 } } })
+    $ipHandles = New-Object System.Collections.ArrayList
+    $directHandles = New-Object System.Collections.ArrayList
+    $dnsHandle = $null
+    $skewHandle = $null
+    if ($probe.ProxyOk) {
+        foreach ($ep in $endpointList) {
+            [void]$ipHandles.Add((Start-CurlRequest -Url $ep.Url -Proxy $proxyUrl -Tag $ep.Source -TimeoutSec 9))
+        }
+        if (-not $reuseDns) { $dnsHandle = Start-CurlRequest -Url 'https://edns.ip-api.com/json' -Proxy $proxyUrl -Follow -TimeoutSec 8 }
+        $skewHandle = Start-CurlRequest -Url 'http://www.baidu.com/' -Direct -HeadersOnly -TimeoutSec 5 -ConnectTimeoutSec 3
+    }
+    if (-not $reuseDirect) {
+        foreach ($ep in $endpointList) {
+            [void]$directHandles.Add((Start-CurlRequest -Url $ep.Url -Direct -Tag $ep.Source -TimeoutSec 8))
+        }
+    }
+
+    $dnsText = $null
+    $skewText = $null
+    $scamText = $null
+    $ipApiText = $null
+    $fraudHandles = New-Object System.Collections.ArrayList
+    $fraudStarted = $false
+    $reuseFraud = $false
+    $deadline = (Get-Date).AddSeconds(11)
+    while ((Get-Date) -lt $deadline) {
+        if ($ipHandles.Count -gt 0) {
+            $next = New-Object System.Collections.ArrayList
+            foreach ($handle in $ipHandles) {
+                if ($handle.Process.HasExited) {
+                    if (-not $probe.Ip) {
+                        $candidate = ConvertFrom-IpResponse -Source $handle.Tag -Raw (Read-CurlRequest $handle)
+                        if ($candidate) { $probe.Ip = $candidate }
+                    }
+                    Stop-CurlRequest $handle
+                } elseif ($probe.Ip) {
+                    Stop-CurlRequest $handle
+                } else {
+                    [void]$next.Add($handle)
+                }
+            }
+            $ipHandles = $next
+        }
+        if ($directHandles.Count -gt 0) {
+            $next = New-Object System.Collections.ArrayList
+            foreach ($handle in $directHandles) {
+                if ($handle.Process.HasExited) {
+                    if (-not $probe.Direct) {
+                        $candidate = ConvertFrom-IpResponse -Source $handle.Tag -Raw (Read-CurlRequest $handle)
+                        if ($candidate) { $probe.Direct = $candidate }
+                    }
+                    Stop-CurlRequest $handle
+                } elseif ($probe.Direct) {
+                    Stop-CurlRequest $handle
+                } else {
+                    [void]$next.Add($handle)
+                }
+            }
+            $directHandles = $next
+        }
+        if ($probe.ProxyOk -and $probe.Ip -and -not $fraudStarted) {
+            $fraudStarted = $true
+            if ($cached -and $cached.Fraud -and $cached.Ip -and $cached.Ip.Ip -eq $probe.Ip.Ip) {
+                $fraudStamp = if ($cached.FraudAt) { [string]$cached.FraudAt } else { [string]$cached.At }
+                $fraudAge = Get-TimestampAgeSeconds $fraudStamp
+                if ($null -ne $fraudAge -and $fraudAge -lt 900) {
+                    $probe.Fraud = $cached.Fraud
+                    $reuseFraud = $true
+                }
+            }
+            if (-not $reuseFraud) {
+                [void]$fraudHandles.Add((Start-CurlRequest -Url ("https://scamalytics.com/ip/{0}" -f $probe.Ip.Ip) -Proxy $proxyUrl -Tag 'scam' -TimeoutSec 8))
+                [void]$fraudHandles.Add((Start-CurlRequest -Url ("http://ip-api.com/json/{0}?fields=status,countryCode,proxy,hosting,isp,org" -f $probe.Ip.Ip) -Proxy $proxyUrl -Tag 'ipapi' -TimeoutSec 7))
+            }
+        }
+        if ($fraudHandles.Count -gt 0) {
+            $nextFraud = New-Object System.Collections.ArrayList
+            foreach ($handle in $fraudHandles) {
+                if ($handle.Process.HasExited) {
+                    if ($handle.Tag -eq 'scam') { $scamText = Read-CurlRequest $handle } else { $ipApiText = Read-CurlRequest $handle }
+                    Stop-CurlRequest $handle
+                } else {
+                    [void]$nextFraud.Add($handle)
+                }
+            }
+            $fraudHandles = $nextFraud
+            if ($fraudHandles.Count -eq 0 -and -not $reuseFraud) {
+                $probe.Fraud = ConvertFrom-FraudResponses -Scamalytics $scamText -IpApiRaw $ipApiText
+            }
+        }
+        if ($dnsHandle -and $dnsHandle.Process.HasExited) {
+            $dnsText = Read-CurlRequest $dnsHandle
+            Stop-CurlRequest $dnsHandle
+            $dnsHandle = $null
+        }
+        if ($skewHandle -and $skewHandle.Process.HasExited) {
+            $skewText = Read-CurlRequest $skewHandle
+            Stop-CurlRequest $skewHandle
+            $skewHandle = $null
+        }
+        if ($ipHandles.Count -eq 0 -and $directHandles.Count -eq 0 -and $fraudHandles.Count -eq 0 -and $null -eq $dnsHandle -and $null -eq $skewHandle) { break }
+        Start-Sleep -Milliseconds 50
+    }
+    foreach ($handle in $ipHandles) { Stop-CurlRequest $handle }
+    foreach ($handle in $directHandles) { Stop-CurlRequest $handle }
+    foreach ($handle in $fraudHandles) { Stop-CurlRequest $handle }
+    if ($dnsHandle) { Stop-CurlRequest $dnsHandle }
+    if ($skewHandle) { Stop-CurlRequest $skewHandle }
+    if ($fraudStarted -and -not $reuseFraud -and -not $probe.Fraud) {
+        $probe.Fraud = ConvertFrom-FraudResponses -Scamalytics $scamText -IpApiRaw $ipApiText
+    }
+
+    $dnsFetched = $false
+    if ($probe.ProxyOk) {
+        if (-not $reuseDns) {
+            $freshDns = ConvertFrom-DnsResponse -Raw $dnsText
+            if ($freshDns) { $probe.Dns = $freshDns; $dnsFetched = $true }
+            elseif ($cached -and $cached.Dns) {
+                $dnsStamp = if ($cached.DnsAt) { [string]$cached.DnsAt } else { [string]$cached.At }
+                $dnsAge = Get-TimestampAgeSeconds $dnsStamp
+                if ($null -ne $dnsAge -and $dnsAge -lt 7200) { $probe.Dns = $cached.Dns; $reuseDns = $true }
+            }
+        }
+        $probe.Skew = ConvertFrom-DateHeader -Headers $skewText
+        if ($null -eq $probe.Skew) {
+            $fallbackHeaders = Invoke-CurlText -Url 'https://www.cloudflare.com/' -Direct -HeadersOnly -TimeoutSec 5 -ConnectTimeoutSec 4
+            $probe.Skew = ConvertFrom-DateHeader -Headers $fallbackHeaders
+        }
+    }
 
     try {
+        $now = (Get-Date).ToString('o')
         $payload = [ordered]@{
-            At      = (Get-Date).ToString('o')
-            ProxyOk = $probe.ProxyOk
+            At       = $now
+            ProxyOk  = $probe.ProxyOk
             ProxyUrl = $probe.ProxyUrl
-            Ip      = $probe.Ip
-            Fraud   = $probe.Fraud
-            Dns     = $probe.Dns
-            Skew    = $probe.Skew
-            Direct  = $probe.Direct
+            Ip       = $probe.Ip
+            Fraud    = $probe.Fraud
+            FraudAt  = if ($reuseFraud -and $cached -and $cached.FraudAt) { [string]$cached.FraudAt } elseif ($probe.Fraud) { $now } else { $null }
+            Dns      = $probe.Dns
+            DnsAt    = if ($dnsFetched) { $now } elseif ($reuseDns -and $cached -and $cached.DnsAt) { [string]$cached.DnsAt } elseif ($probe.Dns) { $now } else { $null }
+            Skew     = $probe.Skew
+            Direct   = $probe.Direct
+            DirectAt = if ($reuseDirect -and $cached -and $cached.DirectAt) { [string]$cached.DirectAt } elseif ($probe.Direct) { $now } else { $null }
         }
         [IO.File]::WriteAllText($cachePath, ($payload | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding $false))
     } catch { }
@@ -918,16 +1216,13 @@ function Get-EnvironmentProbe {
 }
 
 function Invoke-Preflight {
-    param($AppInfo, [switch]$Doctor, $Probe)
+    param($AppInfo, [switch]$Doctor, $Probe, $FirewallRuleCount = $null)
 
     $checks = New-Object System.Collections.ArrayList
-    $proxyUrl = if ($Probe -and $Probe.ProxyUrl) { [string]$Probe.ProxyUrl } else { Resolve-ProxyUrl }
+    if ($null -eq $Probe) { $Probe = Get-EnvironmentProbe -MaxAge 0 }
+    $proxyUrl = if ($Probe.ProxyUrl) { [string]$Probe.ProxyUrl } else { Resolve-ProxyUrl }
     $proxyUri = [Uri]$proxyUrl
-    if ($null -ne $Probe) {
-        $proxyOk = [bool]$Probe.ProxyOk
-    } else {
-        $proxyOk = Test-TcpPort -HostName $proxyUri.Host -Port $proxyUri.Port -TimeoutMs 1800
-    }
+    $proxyOk = [bool]$Probe.ProxyOk
 
     if ($proxyOk) {
         [void]$checks.Add([pscustomobject]@{ Name = '代理端口'; Status = 'PASS'; Detail = ("{0}:{1} 可连接" -f $proxyUri.Host, $proxyUri.Port) })
@@ -1086,10 +1381,11 @@ function Invoke-Preflight {
         [void]$checks.Add([pscustomobject]@{ Name = '应用版本'; Status = 'PASS'; Detail = $AppInfo.Version })
     }
 
-    $rules = @()
-    try { $rules = @(Get-NetFirewallRule -DisplayName 'AI Guard - *' -ErrorAction SilentlyContinue) } catch { }
-    if ($rules.Count -gt 0) {
-        [void]$checks.Add([pscustomobject]@{ Name = '网络锁'; Status = 'INFO'; Detail = ("已安装 {0} 条规则（可选）" -f $rules.Count) })
+    if ($null -eq $FirewallRuleCount) {
+        try { $FirewallRuleCount = @(Get-NetFirewallRule -DisplayName 'AI Guard - *' -ErrorAction SilentlyContinue).Count } catch { $FirewallRuleCount = 0 }
+    }
+    if ([int]$FirewallRuleCount -gt 0) {
+        [void]$checks.Add([pscustomobject]@{ Name = '网络锁'; Status = 'INFO'; Detail = ("已安装 {0} 条规则（可选）" -f [int]$FirewallRuleCount) })
     } else {
         [void]$checks.Add([pscustomobject]@{ Name = '网络锁'; Status = 'INFO'; Detail = '未安装（可选，默认无需开启）' })
     }
@@ -1271,6 +1567,9 @@ function Invoke-Doctor {
     Show-Banner
     Write-Host '环境体检（不启动应用）' -ForegroundColor Cyan
     $overall = 0
+    $probe = Get-EnvironmentProbe -MaxAge 0
+    $firewallCount = 0
+    try { $firewallCount = @(Get-NetFirewallRule -DisplayName 'AI Guard - *' -ErrorAction SilentlyContinue).Count } catch { }
 
     foreach ($appKey in @('claude', 'codex')) {
         $display = $script:Config.apps.$appKey.displayName
@@ -1279,7 +1578,7 @@ function Invoke-Doctor {
             $appInfo = Get-AppInfo -AppKey $appKey
             Write-Host ("安装路径：{0}" -f $appInfo.ExePath) -ForegroundColor DarkGray
             Write-Host ("应用版本：{0}" -f $appInfo.Version) -ForegroundColor DarkGray
-            $pre = Invoke-Preflight -AppInfo $appInfo -Doctor
+            $pre = Invoke-Preflight -AppInfo $appInfo -Doctor -Probe $probe -FirewallRuleCount $firewallCount
             Write-Preflight -Result $pre
             if ($pre.Failures.Count -gt 0) { $overall++ }
         } catch {
@@ -1311,6 +1610,8 @@ function Invoke-Status {
     $apps = [ordered]@{}
     $totalFail = 0
     $totalWarn = 0
+    $rules = 0
+    try { $rules = @(Get-NetFirewallRule -DisplayName 'AI Guard - *' -ErrorAction SilentlyContinue).Count } catch { }
 
     foreach ($key in @('claude', 'codex')) {
         $cfgApp = $script:Config.apps.$key
@@ -1339,7 +1640,7 @@ function Invoke-Status {
             $appInfo = Get-AppInfo -AppKey $key
             $entry.installed = $true
             $entry.version = $appInfo.Version
-            $pre = Invoke-Preflight -AppInfo $appInfo -Probe $probe
+            $pre = Invoke-Preflight -AppInfo $appInfo -Probe $probe -FirewallRuleCount $rules
             $entry.checks = @($pre.Checks | ForEach-Object {
                 [ordered]@{ name = $_.Name; status = $_.Status; detail = $_.Detail }
             })
@@ -1356,9 +1657,6 @@ function Invoke-Status {
         $totalWarn += [int]$entry.warnings
         $apps[$key] = $entry
     }
-
-    $rules = 0
-    try { $rules = @(Get-NetFirewallRule -DisplayName 'AI Guard - *' -ErrorAction SilentlyContinue).Count } catch { }
 
     $geoId = $null
     try { $geoId = (Get-WinHomeLocation).GeoId } catch { }
@@ -1395,6 +1693,10 @@ function Invoke-Status {
     }
 
     $json = $payload | ConvertTo-Json -Depth 8
+    try {
+        $snapshotPath = Join-Path $StateDir 'last-status.json'
+        [IO.File]::WriteAllText($snapshotPath, $json, (New-Object Text.UTF8Encoding $false))
+    } catch { }
 
     if ($StatusFile) {
         $dir = Split-Path -Parent $StatusFile

@@ -20,7 +20,7 @@ macOS 移植分析见 [`docs/macos.md`](docs/macos.md)。
 
 双击桌面上的 **「AI 环境守卫」**，开始菜单里也有同一个入口。
 
-打开后先显示缓存结果，再在后台刷新。标题栏可拖动，右上角是最小化与关闭；关闭主窗口不会停止 Veee，也不会撤销已经生效的分流。
+打开后会立即显示上次检测的状态快照（`state\last-status.json`），再在后台静默刷新，不会整屏锁住界面。刷新期间仍可直接点击启动 Claude / Codex 或其他操作，后台检测会被自动取消并让位。标题栏可拖动，右上角是最小化与关闭；关闭主窗口不会停止 Veee，也不会撤销已经生效的分流。
 
 | 页面 | 作用 |
 | --- | --- |
@@ -211,6 +211,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\run-tests.ps1
 - 域名与代理地址规范化、地区键（国家 + 州/省）判定
 - 绕过列表、`NO_PROXY`、PAC 地址和 Claude / Codex 启动参数
 - 本机 PAC 文件生成与路由优先级；本机有 Node 时实际执行 PAC 验证直连与代理判定
+- IP 响应解析（ipwho / ipapi / ipinfo）、信誉评分、DNS 出口、时钟偏差、缓存年龄与探测缓存命中、直连域名缓存复用
+- 启动器秒开回归：状态快照读取、静默后台刷新与后台任务可取消
 - 所有 `.ps1` 语法、UTF-8 BOM、XAML 元素清单、弹窗跨行回归检查与 WPF 加载
 
 真实链路仍由 `launcher.ps1 -Action route-test` 和 `-Action github-test` 验证。
@@ -228,6 +230,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\run-tests.ps1
 **Claude 登录报 403 / permission_error？**
 
 这可能是账号、组织权限、订阅状态或服务访问策略，环境守卫无法修复。不要在同一节点上高频重试。
+
+**打开应用为什么要等检测？能更快吗？**
+
+应用打开时会先显示上次状态快照，检测在后台进行且不再锁住界面。检测本身也已优化：IP 探测按上次成功的来源优先、多个探测并行执行、单次请求有较短超时；直连出口、DNS、IP 信誉会按时间复用缓存。时钟偏差改为直接读取本机网络可达的公共站点 `Date` 头，不再绕代理。强制刷新时若 Veee 隧道较慢，仍可能需要几秒钟。
 
 **时间检测偶尔失败？**
 

@@ -279,6 +279,110 @@ console.log('ok ' + cases.length);
     }
 
     Write-Host ''
+    Write-Host '== 检测加速与缓存 ==' -ForegroundColor Cyan
+
+    Test-Case 'ConvertTo-CurlArgument 处理空格与引号' {
+        Assert-Equal (ConvertTo-CurlArgument '--max-time') '--max-time'
+        Assert-Equal (ConvertTo-CurlArgument 'http://127.0.0.1:15236') 'http://127.0.0.1:15236'
+        Assert-Equal (ConvertTo-CurlArgument '*') '*'
+        Assert-Equal (ConvertTo-CurlArgument 'a b') '"a b"'
+        Assert-Equal (ConvertTo-CurlArgument 'say "hi"') '"say \"hi\""'
+    }
+
+    Test-Case 'ConvertFrom-IpResponse 解析三家 IP 服务的返回' {
+        $whoRaw = '{"success":true,"ip":"23.165.184.70","country_code":"US","country":"United States","city":"Los Angeles","region":"California","timezone":{"id":"America/Los_Angeles"},"connection":{"isp":"Back Waves Limited"}}'
+        $who = ConvertFrom-IpResponse -Source 'ipwho' -Raw $whoRaw
+        Assert-Equal $who.Ip '23.165.184.70'
+        Assert-Equal $who.Country 'US'
+        Assert-Equal $who.CountryName 'United States'
+        Assert-Equal $who.Region 'California'
+        Assert-Equal $who.Timezone 'America/Los_Angeles'
+        Assert-Equal $who.Org 'Back Waves Limited'
+        Assert-Equal $who.Source 'ipwho'
+
+        $apiRaw = '{"ip":"1.2.3.4","country_code":"US","country_name":"United States","city":"LA","region":"California","timezone":"America/Los_Angeles","org":"Test"}'
+        $api = ConvertFrom-IpResponse -Source 'ipapi' -Raw $apiRaw
+        Assert-Equal $api.Ip '1.2.3.4'
+        Assert-Equal $api.CountryName 'United States'
+        Assert-Equal $api.Source 'ipapi'
+
+        $infoRaw = '{"ip":"5.6.7.8","country":"US","city":"LA","region":"California","timezone":"America/Los_Angeles","org":"Test"}'
+        $info = ConvertFrom-IpResponse -Source 'ipinfo' -Raw $infoRaw
+        Assert-Equal $info.Ip '5.6.7.8'
+        Assert-Equal $info.Source 'ipinfo'
+
+        Assert-True ($null -eq (ConvertFrom-IpResponse -Source 'ipwho' -Raw 'not json')) '非法 JSON 应返回 null'
+        Assert-True ($null -eq (ConvertFrom-IpResponse -Source 'ipwho' -Raw '{"success":false}')) '失败响应应返回 null'
+        Assert-True ($null -eq (ConvertFrom-IpResponse -Source 'ipinfo' -Raw '')) '空响应应返回 null'
+    }
+
+    Test-Case 'ConvertFrom-FraudResponses 解析信誉与类型标记' {
+        $fraud = ConvertFrom-FraudResponses -Scamalytics '<div>Fraud Score: 42</div>' -IpApiRaw '{"status":"success","hosting":true,"proxy":false,"isp":"Test ISP"}'
+        Assert-Equal $fraud.Score 42
+        Assert-Equal $fraud.Hosting $true
+        Assert-Equal $fraud.ProxyFlag $false
+        Assert-Equal $fraud.Isp 'Test ISP'
+        $empty = ConvertFrom-FraudResponses -Scamalytics '' -IpApiRaw ''
+        Assert-True ($null -eq $empty.Score) '缺少评分时应为 null'
+        Assert-True ($null -eq $empty.Hosting) '缺少类型标记时应为 null'
+    }
+
+    Test-Case 'ConvertFrom-DnsResponse 解析 DNS 出口' {
+        $dns = ConvertFrom-DnsResponse -Raw '{"dns":{"ip":"9.9.9.9","geo":"United States - Quad9"}}'
+        Assert-Equal $dns.Ip '9.9.9.9'
+        Assert-Equal $dns.Geo 'United States - Quad9'
+        Assert-True ($null -eq (ConvertFrom-DnsResponse -Raw '')) '空响应应返回 null'
+        Assert-True ($null -eq (ConvertFrom-DnsResponse -Raw '{"error":true}')) '缺少 dns 字段应返回 null'
+    }
+
+    Test-Case 'ConvertFrom-DateHeader 解析时钟偏差' {
+        $future = [DateTimeOffset]::UtcNow.AddSeconds(120).ToString('R')
+        $skew = ConvertFrom-DateHeader -Headers ("HTTP/1.1 200 OK`r`nDate: $future`r`nConnection: keep-alive")
+        Assert-True ($skew -ge 110 -and $skew -le 140) "时钟偏差解析异常：$skew"
+        Assert-True ($null -eq (ConvertFrom-DateHeader -Headers 'HTTP/1.1 200 OK')) '缺少 Date 头应返回 null'
+        Assert-True ($null -eq (ConvertFrom-DateHeader -Headers 'Date: invalid')) '非法日期应返回 null'
+        Assert-True ($null -eq (ConvertFrom-DateHeader -Headers '')) '空响应应返回 null'
+    }
+
+    Test-Case 'Get-TimestampAgeSeconds 计算缓存年龄' {
+        Assert-True ($null -eq (Get-TimestampAgeSeconds '')) '空时间应为 null'
+        Assert-True ($null -eq (Get-TimestampAgeSeconds 'not-a-date')) '非法时间应为 null'
+        Assert-True ($null -eq (Get-TimestampAgeSeconds ((Get-Date).AddMinutes(5).ToString('o')))) '未来时间应为 null'
+        $age = Get-TimestampAgeSeconds ((Get-Date).AddSeconds(-30).ToString('o'))
+        Assert-True ($null -ne $age -and $age -ge 25 -and $age -lt 60) "缓存年龄异常：$age"
+    }
+
+    Test-Case '探测缓存命中时不重新联网' {
+        $cacheDir = Join-Path $TempRoot 'probe-cache'
+        New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
+        $StateDir = $cacheDir
+        $payload = [ordered]@{
+            At       = (Get-Date).ToString('o')
+            ProxyOk  = $true
+            ProxyUrl = $script:Config.proxy.url
+            Ip       = [pscustomobject]@{ Ip = '23.165.184.70'; Country = 'US'; Region = 'California'; Source = 'ipwho' }
+            Fraud    = $null
+            Dns      = $null
+            Skew     = 0
+            Direct   = $null
+        }
+        [IO.File]::WriteAllText((Join-Path $cacheDir 'probe-cache.json'), ($payload | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding $false))
+        $probe = Get-EnvironmentProbe -MaxAge 45
+        Assert-True ([bool]$probe.Cached) '应命中缓存'
+        Assert-True ([bool]$probe.ProxyOk) '缓存中的代理状态应保留'
+        Assert-Equal $probe.Ip.Ip '23.165.184.70'
+        Assert-Equal $probe.ProxyUrl $script:Config.proxy.url
+    }
+
+    Test-Case '直连域名列表在同进程内复用缓存' {
+        $first = @(Get-DirectDomains)
+        $second = @(Get-DirectDomains)
+        Assert-True ($first.Count -gt 1500) '直连域名数量异常'
+        Assert-Equal $second.Count $first.Count
+        Assert-Equal $second[0] $first[0]
+    }
+
+    Write-Host ''
     Write-Host '== 脚本与界面静态检查 ==' -ForegroundColor Cyan
 
     Test-Case '所有 PowerShell 脚本语法解析通过' {
@@ -329,6 +433,19 @@ console.log('ok ' + cases.length);
             Assert-True ($null -ne $node) "缺少元素 $name"
             Assert-Equal $node.GetAttribute('Grid.RowSpan') '2' "$name 必须跨两行显示"
         }
+    }
+
+    Test-Case '启动器秒开：先显示状态快照并静默后台刷新' {
+        $appText = [IO.File]::ReadAllText($AppPath, [Text.Encoding]::UTF8)
+        $launcherText = [IO.File]::ReadAllText((Join-Path $Root 'launcher.ps1'), [Text.Encoding]::UTF8)
+        Assert-True ($appText.Contains('Load-StatusSnapshot')) 'GuardApp 缺少上次状态快照读取'
+        Assert-True ($appText.Contains('Apply-Status $snapshot')) 'GuardApp 启动时未立即应用快照'
+        Assert-True ($appText.Contains('Start-StatusRefresh 45 -Quiet')) 'GuardApp 缺少首次静默后台刷新'
+        Assert-True ($appText.Contains('Stop-QuietJob')) 'GuardApp 缺少取消后台刷新任务的逻辑'
+        Assert-True ($launcherText.Contains('last-status.json')) 'launcher 未写出状态快照'
+        Assert-True ($launcherText.Contains('Invoke-CurlBatch')) 'launcher 缺少并行探测'
+        Assert-True ($launcherText.Contains('--ssl-no-revoke')) 'curl 未禁用吊销检查以兼容系统证书状态'
+        Assert-True ($launcherText.Contains('Get-TimestampAgeSeconds')) 'launcher 缺少缓存年龄判断'
     }
 
     Test-Case 'WPF 能正常加载 ui.xaml' {
