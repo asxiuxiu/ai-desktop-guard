@@ -1,0 +1,359 @@
+﻿#requires -Version 5.1
+$ErrorActionPreference = 'Stop'
+
+try {
+    [Console]::OutputEncoding = [Text.Encoding]::UTF8
+    $OutputEncoding = [Text.Encoding]::UTF8
+} catch { }
+
+$Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+$XamlPath = Join-Path $Root 'app\ui.xaml'
+$AppPath = Join-Path $Root 'app\GuardApp.ps1'
+
+$script:Passed = 0
+$script:Failed = 0
+$script:Skipped = 0
+$script:Failures = New-Object System.Collections.ArrayList
+
+function Assert-True {
+    param($Condition, [string]$Message = '条件不成立')
+    if (-not $Condition) { throw $Message }
+}
+function Assert-Equal {
+    param($Actual, $Expected, [string]$Message = '')
+    if ($Actual -ne $Expected) {
+        $detail = "期望 '$Expected'，实际 '$Actual'"
+        if ($Message) { $detail = "$Message（$detail）" }
+        throw $detail
+    }
+}
+function Assert-Throws {
+    param([scriptblock]$Block, [string]$Pattern = '')
+    $threw = $false; $message = ''
+    try { & $Block | Out-Null } catch { $threw = $true; $message = $_.Exception.Message }
+    if (-not $threw) { throw '预期抛出异常，但未抛出' }
+    if ($Pattern -and $message -notmatch $Pattern) { throw "异常信息不匹配：$message" }
+}
+function Assert-Contains {
+    param($Collection, $Item, [string]$Message = '')
+    if (@($Collection) -notcontains $Item) {
+        if ($Message) { throw "$Message：未找到 $Item" }
+        throw "未找到 $Item"
+    }
+}
+function Test-Case {
+    param([string]$Name, [scriptblock]$Body)
+    try {
+        & $Body
+        $script:Passed++
+        Write-Host ("  [PASS] {0}" -f $Name) -ForegroundColor Green
+    } catch {
+        $script:Failed++
+        $reason = $_.Exception.Message
+        [void]$script:Failures.Add("$Name：$reason")
+        Write-Host ("  [FAIL] {0}" -f $Name) -ForegroundColor Red
+        Write-Host ("         {0}" -f $reason) -ForegroundColor DarkYellow
+    }
+}
+function Skip-Test {
+    param([string]$Name, [string]$Reason)
+    $script:Skipped++
+    Write-Host ("  [SKIP] {0}（{1}）" -f $Name, $Reason) -ForegroundColor Yellow
+}
+
+Write-Host ''
+Write-Host 'AI 环境守卫 · 自动化自测' -ForegroundColor Cyan
+Write-Host ("项目目录：{0}" -f $Root) -ForegroundColor DarkGray
+
+. (Join-Path $Root 'launcher.ps1')
+$script:Config = Get-Config
+
+function Get-InternetSettings {
+    return [pscustomobject]@{
+        ProxyEnable   = 0
+        ProxyServer   = ''
+        ProxyOverride = ''
+        AutoConfigUrl = ''
+        Path          = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+    }
+}
+function Test-TcpPort {
+    param([string]$HostName, [int]$Port, [int]$TimeoutMs = 1000)
+    return $false
+}
+
+$TempRoot = Join-Path ([IO.Path]::GetTempPath()) ('aiguard-tests-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $TempRoot -Force | Out-Null
+$StateDir = $TempRoot
+$RoutingBackupPath = Join-Path $TempRoot 'routing-backup.json'
+$RouteTestPath = Join-Path $TempRoot 'route-test.json'
+
+try {
+    Write-Host ''
+    Write-Host '== 配置与规则 ==' -ForegroundColor Cyan
+
+    Test-Case '配置可解析且必要字段完整' {
+        Assert-True ($null -ne $script:Config) '配置为空'
+        Assert-Equal $script:Config.expected.country 'US'
+        Assert-Equal $script:Config.proxy.url 'http://127.0.0.1:15236'
+        Assert-True ([int]$script:Config.routing.pacPort -gt 0) 'pacPort 无效'
+        Assert-True (@($script:Config.launch.extraSwitches).Count -gt 0) '缺少启动参数'
+    }
+
+    Test-Case '规则文件数量和关键域名符合预期' {
+        $direct = @(Get-DirectDomains)
+        $proxy = @(Get-ProxyDomains)
+        $suffix = @(Get-DirectSuffixes)
+        Assert-True ($direct.Count -gt 1500) "国内域名数量偏少：$($direct.Count)"
+        Assert-True ($proxy.Count -gt 2000) "海外域名数量偏少：$($proxy.Count)"
+        Assert-True ($suffix.Count -gt 20) "国内后缀数量偏少：$($suffix.Count)"
+        foreach ($domain in @('kimi.com', 'baidu.com', '12306.cn')) { Assert-Contains $direct $domain '国内直连名单缺少' }
+        foreach ($domain in @('github.com', 'claude.ai', 'google.com')) { Assert-Contains $proxy $domain '海外代理名单缺少' }
+        Assert-Contains $suffix 'cn' '后缀缺少 .cn'
+    }
+
+    Test-Case '国内与海外名单不重叠且域名格式合法' {
+        $direct = @(Get-DirectDomains)
+        $proxy = @(Get-ProxyDomains)
+        $proxySet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        foreach ($item in $proxy) { [void]$proxySet.Add($item) }
+        $overlap = @($direct | Where-Object { $proxySet.Contains($_) })
+        Assert-Equal $overlap.Count 0 "国内外名单重叠：$($overlap | Select-Object -First 3)"
+        $pattern = '^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$'
+        $invalid = @(@($direct + $proxy) | Where-Object { $_ -notmatch $pattern })
+        Assert-Equal $invalid.Count 0 "存在非法域名：$($invalid | Select-Object -First 3)"
+    }
+
+    Write-Host ''
+    Write-Host '== 域名与代理规范化 ==' -ForegroundColor Cyan
+
+    Test-Case 'Normalize-Domain 处理大小写、空格、协议前缀与通配符' {
+        Assert-Equal (Normalize-Domain '  Kimi.COM. ') 'kimi.com'
+        Assert-Equal (Normalize-Domain 'https://www.Baidu.com/s?wd=1') 'www.baidu.com'
+        Assert-Equal (Normalize-Domain '*.Example.org') 'example.org'
+        Assert-Equal (Normalize-Domain '.foo.cn') 'foo.cn'
+    }
+
+    Test-Case 'Normalize-Domain 拒绝空值、单标签和非法格式' {
+        Assert-Throws { Normalize-Domain '' } '请输入'
+        Assert-Throws { Normalize-Domain 'localhost' }
+        Assert-Throws { Normalize-Domain 'bad domain' }
+        Assert-Throws { Normalize-Domain 'example.com/path' }
+        Assert-Throws { Normalize-Domain 'http://' }
+    }
+
+    Test-Case 'ConvertTo-ProxyUrl 规范化端口与地址' {
+        Assert-Equal (ConvertTo-ProxyUrl '127.0.0.1:15236') 'http://127.0.0.1:15236'
+        Assert-Equal (ConvertTo-ProxyUrl 'http://127.0.0.1:15236/') 'http://127.0.0.1:15236'
+        Assert-Equal (ConvertTo-ProxyUrl 'http=127.0.0.1:7890;socks=127.0.0.1:7891') 'http://127.0.0.1:7890'
+        Assert-True ($null -eq (ConvertTo-ProxyUrl '')) '空代理应返回 null'
+        Assert-True ($null -eq (ConvertTo-ProxyUrl 'not a url')) '非法代理应返回 null'
+    }
+
+    Write-Host ''
+    Write-Host '== 地区与分流规则 ==' -ForegroundColor Cyan
+
+    Test-Case '地区键按国家与州/省判定' {
+        $ca1 = [pscustomobject]@{ Country = 'US'; Region = 'California'; Ip = '1.1.1.1' }
+        $ca2 = [pscustomobject]@{ Country = 'US'; Region = 'California'; Ip = '2.2.2.2' }
+        $tx = [pscustomobject]@{ Country = 'US'; Region = 'Texas'; Ip = '3.3.3.3' }
+        $noRegion = [pscustomobject]@{ Country = 'JP'; Region = ''; Ip = '4.4.4.4' }
+        Assert-Equal (Get-RegionKey $ca1) 'US|California'
+        Assert-Equal (Get-RegionKey $ca1) (Get-RegionKey $ca2)
+        Assert-True ((Get-RegionKey $ca1) -ne (Get-RegionKey $tx)) '不同州不应视为同地区'
+        Assert-Equal (Get-RegionKey $noRegion) 'JP'
+        Assert-Equal (Get-RegionKey $null) ''
+        Assert-Equal (Get-RegionName $ca1) 'California, US'
+        Assert-Equal (Get-RegionName $null) '未知地区'
+    }
+
+    Test-Case '绕过规则包含本机、核心域名与国内后缀' {
+        $expanded = @(Expand-BypassDomains @('kimi.com'))
+        foreach ($item in @('localhost', '127.0.0.1', '::1', '<local>', 'kimi.com', '*.kimi.com')) { Assert-Contains $expanded $item }
+        Assert-Equal $expanded.Count 6
+        $appRules = @(Get-AppBypassRules)
+        foreach ($item in @('*.kimi.com', '*.moonshot.cn', '*.cn')) { Assert-Contains $appRules $item }
+        $systemRules = @(Get-SystemBypassRules)
+        foreach ($item in @('localhost', '*.kimi.com', '*.cn')) { Assert-Contains $systemRules $item }
+        $noProxy = @(Get-NoProxyRules)
+        foreach ($item in @('localhost', 'kimi.com', '.cn')) { Assert-Contains $noProxy $item }
+    }
+
+    Test-Case 'PAC 地址使用配置端口' {
+        Assert-Equal (Get-PacUrl) ("http://127.0.0.1:{0}/proxy.pac" -f [int]$script:Config.routing.pacPort)
+    }
+
+    Test-Case 'Build-LaunchArguments 注入代理与绕过参数' {
+        if (Test-Path $RoutingBackupPath) { Remove-Item $RoutingBackupPath -Force }
+        $args = Build-LaunchArguments
+        Assert-True ($args -like '*--proxy-server=http://127.0.0.1:15236*') '缺少代理服务器参数'
+        $bypassMatch = [regex]::Match($args, '--proxy-bypass-list="([^"]*)"')
+        Assert-True $bypassMatch.Success '缺少绕过列表参数'
+        $bypassItems = @($bypassMatch.Groups[1].Value -split ';')
+        Assert-Equal $bypassItems.Count 3 "分流关闭时绕过列表不正确：$($bypassMatch.Groups[1].Value)"
+        foreach ($item in @('localhost', '127.0.0.1', '::1')) { Assert-Contains $bypassItems $item }
+        foreach ($switch in @('--disable-quic', '--dns-prefetch-disable', '--accept-lang=en-US,en')) {
+            Assert-True ($args.Contains($switch)) "缺少启动参数 $switch"
+        }
+        [IO.File]::WriteAllText($RoutingBackupPath, '{"active":true}', (New-Object Text.UTF8Encoding $false))
+        try {
+            $routed = Build-LaunchArguments
+            Assert-True ($routed.Contains('*.kimi.com')) '分流开启时缺少核心绕过域名'
+            Assert-True ($routed.Contains('*.cn')) '分流开启时缺少国内后缀绕过'
+        } finally { Remove-Item $RoutingBackupPath -Force -ErrorAction SilentlyContinue }
+    }
+
+    Write-Host ''
+    Write-Host '== PAC 生成与执行 ==' -ForegroundColor Cyan
+
+    Test-Case 'Write-PacFile 生成包含完整规则的本机 PAC' {
+        $StateDir = Join-Path $TempRoot 'pac'
+        New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
+        Write-PacFile
+        $pacPath = Join-Path $StateDir 'aiguard.pac'
+        Assert-True (Test-Path $pacPath) 'PAC 文件未生成'
+        $content = [IO.File]::ReadAllText($pacPath, [Text.Encoding]::UTF8)
+        Assert-True ($content.Contains('function FindProxyForURL')) 'PAC 缺少 FindProxyForURL'
+        Assert-True ($content.Contains('Object.create(null)')) 'PAC 未使用无原型哈希表'
+        Assert-True ($content.Contains('PROXY 127.0.0.1:15236')) 'PAC 代理地址不正确'
+        Assert-True ($content.Contains('"kimi.com"')) 'PAC 缺少核心直连域名'
+        Assert-True ($content.Contains('"github.com"')) 'PAC 缺少海外代理域名'
+    }
+
+    $Node = Get-Command node -ErrorAction SilentlyContinue
+    if (-not $Node) {
+        Skip-Test 'PAC 路由判定（Node 实际执行）' '未安装 node'
+    } else {
+        Test-Case 'PAC 路由判定（Node 实际执行）' {
+            $StateDir = Join-Path $TempRoot 'pac'
+            $pacPath = Join-Path $StateDir 'aiguard.pac'
+            Assert-True (Test-Path $pacPath) '缺少上一步生成的 PAC 文件'
+            $harnessPath = Join-Path $TempRoot 'pac-harness.js'
+            $harness = @'
+const fs = require('fs');
+const vm = require('vm');
+const pacPath = process.argv[2];
+const casesPath = process.argv[3];
+const code = fs.readFileSync(pacPath, 'utf8');
+const sandbox = { isPlainHostName(host) { return host.indexOf('.') === -1; } };
+vm.createContext(sandbox);
+vm.runInContext(code, sandbox);
+const cases = JSON.parse(fs.readFileSync(casesPath, 'utf8'));
+let failed = 0;
+for (const item of cases) {
+  const actual = sandbox.FindProxyForURL('http://' + item.host + '/', item.host);
+  if (actual !== item.expect) {
+    console.error('PAC mismatch for ' + item.host + ': expected ' + item.expect + ', got ' + actual);
+    failed++;
+  }
+}
+if (failed > 0) process.exit(1);
+console.log('ok ' + cases.length);
+'@
+            [IO.File]::WriteAllText($harnessPath, $harness, (New-Object Text.UTF8Encoding $false))
+            $proxyUri = [Uri]$script:Config.proxy.url
+            $proxyRule = "PROXY $($proxyUri.Host):$($proxyUri.Port)"
+            $cases = @(
+                [pscustomobject]@{ host = 'www.kimi.com'; expect = 'DIRECT' },
+                [pscustomobject]@{ host = 'kimi.com'; expect = 'DIRECT' },
+                [pscustomobject]@{ host = 'api.moonshot.cn'; expect = 'DIRECT' },
+                [pscustomobject]@{ host = 'www.baidu.com'; expect = 'DIRECT' },
+                [pscustomobject]@{ host = 'www.12306.cn'; expect = 'DIRECT' },
+                [pscustomobject]@{ host = 'some-random-site.cn'; expect = 'DIRECT' },
+                [pscustomobject]@{ host = 'WWW.KIMI.COM.'; expect = 'DIRECT' },
+                [pscustomobject]@{ host = 'localhost'; expect = 'DIRECT' },
+                [pscustomobject]@{ host = 'intranet'; expect = 'DIRECT' },
+                [pscustomobject]@{ host = 'github.com'; expect = $proxyRule },
+                [pscustomobject]@{ host = 'api.github.com'; expect = $proxyRule },
+                [pscustomobject]@{ host = 'claude.ai'; expect = $proxyRule },
+                [pscustomobject]@{ host = 'www.google.com'; expect = $proxyRule }
+            )
+            $casesPath = Join-Path $TempRoot 'pac-cases.json'
+            [IO.File]::WriteAllText($casesPath, (ConvertTo-Json -InputObject $cases -Depth 4), (New-Object Text.UTF8Encoding $false))
+            $previous = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try { $output = (& node $harnessPath $pacPath $casesPath 2>&1 | Out-String).Trim(); $code = $LASTEXITCODE }
+            finally { $ErrorActionPreference = $previous }
+            Assert-Equal $code 0 "PAC 判定失败：$output"
+        }
+    }
+
+    Write-Host ''
+    Write-Host '== 脚本与界面静态检查 ==' -ForegroundColor Cyan
+
+    Test-Case '所有 PowerShell 脚本语法解析通过' {
+        $files = @(Get-ChildItem -Path $Root -Recurse -Filter '*.ps1' | Where-Object { $_.FullName -notmatch '\\\.git\\' })
+        Assert-True ($files.Count -ge 4) '未找到脚本文件'
+        foreach ($file in $files) {
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$errors)
+            Assert-Equal @($errors).Count 0 "$($file.Name) 存在语法错误：$($errors | Select-Object -First 1)"
+        }
+    }
+
+    Test-Case '需要中文的脚本保留 UTF-8 BOM' {
+        foreach ($relative in @('launcher.ps1', 'app\GuardApp.ps1', 'modules\GitHub.ps1', 'tests\run-tests.ps1')) {
+            $path = Join-Path $Root $relative
+            $bytes = [IO.File]::ReadAllBytes($path)
+            $bom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+            Assert-True $bom "$relative 缺少 UTF-8 BOM"
+        }
+    }
+
+    Test-Case 'ui.xaml 是合法 XML 且元素名称与 GuardApp 清单一致' {
+        $xamlText = [IO.File]::ReadAllText($XamlPath, [Text.Encoding]::UTF8)
+        $doc = New-Object System.Xml.XmlDocument
+        $doc.LoadXml($xamlText)
+        $ns = New-Object System.Xml.XmlNamespaceManager($doc.NameTable)
+        $ns.AddNamespace('x', 'http://schemas.microsoft.com/winfx/2006/xaml')
+        $xamlNames = @($doc.SelectNodes('//*[@x:Name]', $ns) | ForEach-Object { $_.GetAttribute('Name', 'http://schemas.microsoft.com/winfx/2006/xaml') })
+        $appText = [IO.File]::ReadAllText($AppPath, [Text.Encoding]::UTF8)
+        $match = [regex]::Match($appText, '(?s)\$names\s*=\s*@\((?<body>.*?)\r?\n\)')
+        Assert-True $match.Success '未找到 GuardApp 的 $names 清单'
+        $declared = @([regex]::Matches($match.Groups['body'].Value, "'([^']+)'") | ForEach-Object { $_.Groups[1].Value })
+        Assert-True ($declared.Count -gt 50) '元素清单解析异常'
+        $declaredDuplicates = @($declared | Group-Object | Where-Object Count -gt 1 | ForEach-Object Name)
+        Assert-Equal $declaredDuplicates.Count 0 "GuardApp 清单存在重复名称：$($declaredDuplicates -join ', ')"
+        $missing = @($declared | Where-Object { $xamlNames -notcontains $_ })
+        Assert-Equal $missing.Count 0 "XAML 缺少元素：$($missing -join ', ')"
+    }
+
+    Test-Case '弹窗与 Toast 覆盖整个窗口（回归：标题栏裁切）' {
+        $xamlText = [IO.File]::ReadAllText($XamlPath, [Text.Encoding]::UTF8)
+        $doc = New-Object System.Xml.XmlDocument
+        $doc.LoadXml($xamlText)
+        $ns = New-Object System.Xml.XmlNamespaceManager($doc.NameTable)
+        $ns.AddNamespace('x', 'http://schemas.microsoft.com/winfx/2006/xaml')
+        foreach ($name in @('Overlay', 'Toast')) {
+            $node = $doc.SelectSingleNode("//*[@x:Name='$name']", $ns)
+            Assert-True ($null -ne $node) "缺少元素 $name"
+            Assert-Equal $node.GetAttribute('Grid.RowSpan') '2' "$name 必须跨两行显示"
+        }
+    }
+
+    Test-Case 'WPF 能正常加载 ui.xaml' {
+        Add-Type -AssemblyName PresentationFramework
+        Add-Type -AssemblyName PresentationCore
+        Add-Type -AssemblyName WindowsBase
+        Add-Type -AssemblyName System.Xaml
+        $xamlText = [IO.File]::ReadAllText($XamlPath, [Text.Encoding]::UTF8)
+        $reader = [System.Xml.XmlReader]::Create((New-Object System.IO.StringReader($xamlText)))
+        $window = [System.Windows.Markup.XamlReader]::Load($reader)
+        Assert-True ($null -ne $window) 'XAML 加载结果为空'
+        foreach ($name in @('Overlay', 'Toast', 'BtnGithubOptimize', 'BtnGithubHome', 'PageHome')) {
+            Assert-True ($null -ne $window.FindName($name)) "WPF 加载后找不到 $name"
+        }
+    }
+}
+finally {
+    if (Test-Path $TempRoot) { Remove-Item $TempRoot -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+Write-Host ''
+Write-Host ("结果：通过 {0} · 失败 {1} · 跳过 {2}" -f $script:Passed, $script:Failed, $script:Skipped) -ForegroundColor $(if ($script:Failed -eq 0) { 'Green' } else { 'Red' })
+if ($script:Failed -gt 0) {
+    Write-Host '失败项：' -ForegroundColor Red
+    foreach ($item in $script:Failures) { Write-Host ("  - {0}" -f $item) -ForegroundColor Red }
+    exit 1
+}
+exit 0

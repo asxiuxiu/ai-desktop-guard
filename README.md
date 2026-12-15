@@ -148,6 +148,8 @@ AI-Desktop-Guard\
 │  ├─ GitHub.ps1            Git 全局配置、SSH 443 优化、测试与恢复
 │  └─ PacServer.ps1         仅监听本机回环的 PAC 规则服务
 ├─ rules\                   国内、海外与后缀精选规则及来源说明
+├─ tests\
+│  └─ run-tests.ps1         零依赖自动化自测，不修改系统与网络
 ├─ config.json              期望地区、Veee 端口、直连名单、启动参数
 ├─ launcher.cmd             命令行菜单（后备）
 ├─ bin\                     命令行快捷入口（后备）
@@ -197,7 +199,23 @@ powershell -NoProfile -ExecutionPolicy Bypass -File launcher.ps1 -Action github-
 
 完整动作：`menu` `launch` `doctor` `status` `align` `restore` `lock-install` `lock-remove` `trust-region` `route-enable` `route-disable` `route-add` `route-remove` `route-test` `proxy-save` `github-optimize` `github-test` `github-restore` `logs` `install-shortcuts` `open-config`。
 
-## 八、常见问题
+## 八、自动化测试
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\run-tests.ps1
+```
+
+自测使用临时目录和模拟的系统设置，不会修改真实代理、分流、Git 或系统配置，也不依赖 Veee 在线。覆盖范围：
+
+- 配置可解析、国内外规则数量与关键域名、两份名单无重叠且格式合法
+- 域名与代理地址规范化、地区键（国家 + 州/省）判定
+- 绕过列表、`NO_PROXY`、PAC 地址和 Claude / Codex 启动参数
+- 本机 PAC 文件生成与路由优先级；本机有 Node 时实际执行 PAC 验证直连与代理判定
+- 所有 `.ps1` 语法、UTF-8 BOM、XAML 元素清单、弹窗跨行回归检查与 WPF 加载
+
+真实链路仍由 `launcher.ps1 -Action route-test` 和 `-Action github-test` 验证。
+
+## 九、常见问题
 
 **Kimi 仍然走代理？**
 

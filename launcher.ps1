@@ -1891,6 +1891,8 @@ function Show-Menu {
 # 入口
 # ---------------------------------------------------------------------------
 
+if ($MyInvocation.InvocationName -eq '.') { return }
+
 . (Join-Path $ScriptRoot 'modules\GitHub.ps1')
 
 Initialize-Dirs
