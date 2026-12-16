@@ -666,15 +666,17 @@ function Complete-Job {
         return
     }
     if ($job.Kind -eq 'route-test') {
+        $hadResult = $false
         if ($job.StatusFile -and (Test-Path $job.StatusFile)) {
             try {
                 $result = [IO.File]::ReadAllText($job.StatusFile, [Text.Encoding]::UTF8) | ConvertFrom-Json
                 if ($script:Status) { $script:Status.routing.LastTest = $result; Apply-Network $script:Status }
                 Show-Toast $(if ($result.Ok) { '分流验证通过：Kimi 直连，Claude 走代理' } else { '分流已测试，但结果不完全符合预期' }) $(if ($result.Ok) { 'ok' } else { 'warn' })
+                $hadResult = $true
             } catch { }
             Remove-Item $job.StatusFile -Force -ErrorAction SilentlyContinue
         }
-        if ($code -ne 0 -and -not (Test-Path $job.StatusFile)) { Show-Message '分流测试未完成' "返回代码 $code`n`n$tail" }
+        if ($code -ne 0 -and -not $hadResult) { Show-Message '分流测试未完成' "返回代码 $code`n`n$tail" }
         Start-StatusRefresh 600 -Quiet; return
     }
     if ($job.Kind -eq 'github-test') {

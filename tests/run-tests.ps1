@@ -502,6 +502,93 @@ public static class AIGuardRelayLoopbackProbe
         }
     }
 
+    Test-Case '长连接隧道空闲超过 15 秒仍保持（回归：Codex 反复重连）' {
+        if (-not ('AIGuardFailoverRelay' -as [type])) {
+            Add-Type -TypeDefinition $script:FailoverRelaySource -Language CSharp
+        }
+        if (-not ('AIGuardRelayIdleProbe' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+
+public static class AIGuardRelayIdleProbe
+{
+    public static bool Run(int relayPort)
+    {
+        TcpListener origin = new TcpListener(IPAddress.Loopback, 0);
+        origin.Start();
+        try
+        {
+            int originPort = ((IPEndPoint)origin.LocalEndpoint).Port;
+            Thread worker = new Thread(delegate()
+            {
+                try
+                {
+                    using (TcpClient accepted = origin.AcceptTcpClient())
+                    {
+                        NetworkStream stream = accepted.GetStream();
+                        byte[] buf = new byte[64];
+                        byte[] response = Encoding.ASCII.GetBytes("ok");
+                        while (true)
+                        {
+                            int n = stream.Read(buf, 0, buf.Length);
+                            if (n <= 0) { break; }
+                            stream.Write(response, 0, response.Length);
+                            stream.Flush();
+                        }
+                    }
+                }
+                catch { }
+            });
+            worker.IsBackground = true;
+            worker.Start();
+            using (TcpClient client = new TcpClient())
+            {
+                client.ReceiveTimeout = 25000;
+                client.SendTimeout = 5000;
+                client.Connect(IPAddress.Loopback, relayPort);
+                NetworkStream stream = client.GetStream();
+                byte[] connect = Encoding.ASCII.GetBytes("CONNECT 127.0.0.1:" + originPort + " HTTP/1.1\r\nHost: 127.0.0.1:" + originPort + "\r\n\r\n");
+                stream.Write(connect, 0, connect.Length);
+                byte[] header = new byte[512];
+                int n = stream.Read(header, 0, header.Length);
+                string head = Encoding.ASCII.GetString(header, 0, n);
+                if (!head.StartsWith("HTTP/1.1 200")) { return false; }
+                // 模拟模型长思考：客户端 17 秒完全不发数据，隧道必须保持。
+                Thread.Sleep(17000);
+                byte[] payload = Encoding.ASCII.GetBytes("ping");
+                stream.Write(payload, 0, payload.Length);
+                byte[] response = new byte[64];
+                int r = stream.Read(response, 0, response.Length);
+                string text = Encoding.ASCII.GetString(response, 0, r);
+                return text.IndexOf("ok", StringComparison.Ordinal) >= 0;
+            }
+        }
+        finally { origin.Stop(); }
+    }
+}
+'@
+        }
+        $probe = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+        $probe.Start()
+        $testPort = [int]$probe.LocalEndpoint.Port
+        $probe.Stop()
+        $idleState = Join-Path $TempRoot 'relay-idle-state.json'
+        [IO.File]::WriteAllText($idleState, '{"mode":"direct","failOpen":true,"activeUrl":""}', (New-Object Text.UTF8Encoding $false))
+        $relay = New-Object AIGuardFailoverRelay($testPort, $idleState)
+        $relay.Start()
+        try {
+            Start-Sleep -Milliseconds 200
+            Assert-True ([AIGuardRelayIdleProbe]::Run($testPort)) '隧道在 17 秒空闲后被切断，握手阶段的 15 秒超时泄漏到了转发阶段'
+        } finally {
+            $relay.Stop()
+            $relay.Dispose()
+        }
+    }
+
     Test-Case '回环代理地址规范化并拒绝非本机地址' {
         $info = Test-LoopbackProxyUrl 'http://localhost:15236/'
         Assert-True ($null -ne $info) 'localhost 应被识别'

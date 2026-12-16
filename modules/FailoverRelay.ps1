@@ -97,11 +97,14 @@ public sealed class AIGuardFailoverRelay : IDisposable
             string firstLine = firstEnd >= 0 ? headerText.Substring(0, firstEnd) : headerText;
             string[] parts = firstLine.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
             if (parts.Length < 2) { return; }
+            // 头部读取完成后取消握手阶段的 15 秒超时：SSE/WebSocket 等长连接可能长时间无上行数据。
+            client.ReceiveTimeout = 0;
+            client.SendTimeout = 0;
             string method = parts[0].ToUpperInvariant();
             string target = parts[1];
             if (method == "CONNECT")
             {
-                HandleConnect(clientStream, target);
+                HandleConnect(clientStream, target, GetBytesAfterHeader(headerBytes));
             }
             else
             {
@@ -182,7 +185,25 @@ public sealed class AIGuardFailoverRelay : IDisposable
         return null;
     }
 
-    private void HandleConnect(NetworkStream clientStream, string target)
+    private static byte[] GetBytesAfterHeader(byte[] data)
+    {
+        if (data == null) { return null; }
+        for (int i = 0; i + 3 < data.Length; i++)
+        {
+            if (data[i] == 13 && data[i + 1] == 10 && data[i + 2] == 13 && data[i + 3] == 10)
+            {
+                int start = i + 4;
+                int count = data.Length - start;
+                if (count <= 0) { return null; }
+                byte[] rest = new byte[count];
+                Buffer.BlockCopy(data, start, rest, 0, count);
+                return rest;
+            }
+        }
+        return null;
+    }
+
+    private void HandleConnect(NetworkStream clientStream, string target, byte[] initialData)
     {
         string host;
         int port;
@@ -225,7 +246,13 @@ public sealed class AIGuardFailoverRelay : IDisposable
             byte[] ok = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\nProxy-Agent: AI-Desktop-Guard-Relay\r\n\r\n");
             clientStream.Write(ok, 0, ok.Length);
             clientStream.Flush();
-            RelayBidirectional(clientStream, remote.GetStream());
+            NetworkStream tunnel = remote.GetStream();
+            if (initialData != null && initialData.Length > 0)
+            {
+                tunnel.Write(initialData, 0, initialData.Length);
+                tunnel.Flush();
+            }
+            RelayBidirectional(clientStream, tunnel);
         }
         catch { }
         finally

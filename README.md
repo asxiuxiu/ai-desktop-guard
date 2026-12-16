@@ -88,7 +88,7 @@ GitHub 状态与测试位于 `state\github-test.json`。SSH 返回“successfull
 - 每个候选都通过 `curl.exe` 真实请求出口 IP 接口，校验国家/州省是否匹配可信地区（默认 `US` + `California`），避免把香港/其他地区节点误当后备。
 - 当前代理健康且地区匹配时保持粘滞；需要切换时优先 `preferTools` 顺序（默认 `Veee`、`Clash Verge`），再按延迟排序。
 - **Clash Verge 后备**：没有地区匹配的可用代理但 Clash 控制器可达时，通过命名管道 `\\.\pipe\verge-mihomo`（或 `external-controller`）在 `Proxy` 等选择组里挑选洛杉矶节点，测延迟后切换并复验出口地区；全部失败会恢复原节点。相关配置：`failover.clashAutoSelect`、`failover.clashRegionNodePattern`。
-- **固定端口容错转发**：用户级 `HTTP_PROXY/HTTPS_PROXY/ALL_PROXY` 固定指向本机 `http://127.0.0.1:15239`（`failover.localProxyPort`），由独立后台进程 `modules\FailoverRelay.ps1` 监听；它按当前容错状态把连接转发给健康上游代理（Veee / Clash Verge），上游端口关闭或隧道握手失败时逐连接回落直连，并短暂屏蔽失效上游，避免已经在运行的 Kimi Code、终端和其他进程因端口切换或代理突然失效而断网。
+- **固定端口容错转发**：用户级 `HTTP_PROXY/HTTPS_PROXY/ALL_PROXY` 固定指向本机 `http://127.0.0.1:15239`（`failover.localProxyPort`），由独立后台进程 `modules\FailoverRelay.ps1` 监听；它按当前容错状态把连接转发给健康上游代理（Veee / Clash Verge），上游端口关闭或隧道握手失败时逐连接回落直连，并短暂屏蔽失效上游，避免已经在运行的 Kimi Code、终端和其他进程因端口切换或代理突然失效而断网。15 秒读写超时只用于握手阶段读取头部，隧道建立后即取消，SSE / WebSocket 等长连接可以长时间空闲而不会被切断；CONNECT 头部之后同包到达的数据也会原样转发，不会丢失。
 - **全挂直连兜底**：所有候选都不可达/不符合地区时，关闭 WinINET 系统代理和 PAC、恢复 GitHub 优化前配置并清除指向本机回环的死 Git 代理；用户代理变量保持指向固定端口容错转发器（转发器未运行时才清空）。此时 Kimi Code（`api.kimi.com`、OpenCode 等）和国内服务可继续直连，守卫界面显示「直连兜底」。任一代理恢复后自动写回配置、系统代理/PAC、GitHub 优化并复验。
 - 只接受 `http://127.0.0.1:*` / `localhost` 形式的本机 HTTP 代理，不把流量转发到外部设备。
 - 触发时机：登录时通过 `HKCU\...\Run` 的 `AI-Desktop-Guard-ProxyStartup`（`bin\start-proxy-ensure.vbs`）立即执行一次代理容错；同时保留每 2 分钟运行一次的计划任务 `AI-Desktop-Guard-ProxyFailover`（经 `wscript.exe` 运行 `bin\start-proxy-ensure.vbs` 隐藏启动，无控制台闪窗）、守卫界面状态刷新（`-EnsureProxy`）、启动 Claude/Codex 前和环境体检前触发。
