@@ -394,6 +394,112 @@ console.log('ok ' + cases.length);
         Assert-True ([bool]$script:Config.failover.requireRegionMatch) '应默认要求地区匹配'
         Assert-True ([int]$script:Config.failover.probeTimeoutSec -ge 2) '探测超时过短'
         Assert-True (@($script:Config.failover.preferTools).Count -ge 1) '缺少代理优先级'
+        Assert-True ([int]$script:Config.failover.localProxyPort -gt 0) '缺少本地容错转发端口'
+        Assert-True ([int]$script:Config.failover.localProxyPort -ne [int]$script:Config.routing.pacPort) '本地容错转发端口不能与 PAC 端口相同'
+        Assert-True ((Get-FailoverRelayUrl) -match '^http://127\.0\.0\.1:\d+$') '本地容错转发地址格式不正确'
+    }
+
+    Test-Case '本地容错转发端口不会成为上游代理候选' {
+        $relayUrl = Get-FailoverRelayUrl
+        Assert-True ($null -eq (New-FailoverCandidate -Url $relayUrl)) '容错转发端口不应被当成上游代理候选'
+        Assert-True ($null -ne (New-FailoverCandidate -Url 'http://127.0.0.1:15236')) '真实代理端口应保留为候选'
+        $settings = Get-FailoverSettings
+        Assert-Equal ([int]$settings.LocalProxyPort) ([int]$script:Config.failover.localProxyPort)
+    }
+
+    Test-Case '代理环境变量优先固定指向本地容错转发器' {
+        $relayUrl = Get-FailoverRelayUrl
+        $active = 'http://127.0.0.1:15236'
+        $alive = Test-FailoverRelayAlive -Port (Get-FailoverRelayPort) -TimeoutMs 120
+        $value = Get-FailoverEnvProxyUrl -ActiveUrl $active
+        if ($alive) { Assert-Equal $value $relayUrl '转发器存活时环境变量应固定指向它' }
+        else { Assert-Equal $value $active '转发器未运行时环境变量应回退到上游代理' }
+        $directValue = Get-FailoverEnvProxyUrl -ActiveUrl ''
+        Assert-Equal $directValue $(if ($alive) { $relayUrl } else { '' }) '直连兜底时的环境变量应保持稳定'
+    }
+
+    Test-Case '固定端口容错转发器直连与上游失效回落可用' {
+        if (-not ('AIGuardFailoverRelay' -as [type])) {
+            Add-Type -TypeDefinition $script:FailoverRelaySource -Language CSharp
+        }
+        if (-not ('AIGuardRelayLoopbackProbe' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+
+public static class AIGuardRelayLoopbackProbe
+{
+    public static bool Run(int relayPort)
+    {
+        TcpListener origin = new TcpListener(IPAddress.Loopback, 0);
+        origin.Start();
+        try
+        {
+            int originPort = ((IPEndPoint)origin.LocalEndpoint).Port;
+            Thread worker = new Thread(delegate()
+            {
+                try
+                {
+                    using (TcpClient accepted = origin.AcceptTcpClient())
+                    {
+                        NetworkStream stream = accepted.GetStream();
+                        byte[] buf = new byte[32];
+                        stream.Read(buf, 0, buf.Length);
+                        byte[] response = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                        stream.Write(response, 0, response.Length);
+                    }
+                }
+                catch { }
+            });
+            worker.IsBackground = true;
+            worker.Start();
+            using (TcpClient client = new TcpClient())
+            {
+                client.ReceiveTimeout = 5000;
+                client.SendTimeout = 5000;
+                client.Connect(IPAddress.Loopback, relayPort);
+                NetworkStream stream = client.GetStream();
+                byte[] connect = Encoding.ASCII.GetBytes("CONNECT 127.0.0.1:" + originPort + " HTTP/1.1\r\nHost: 127.0.0.1:" + originPort + "\r\n\r\n");
+                stream.Write(connect, 0, connect.Length);
+                byte[] header = new byte[512];
+                int n = stream.Read(header, 0, header.Length);
+                string head = Encoding.ASCII.GetString(header, 0, n);
+                if (!head.StartsWith("HTTP/1.1 200")) { return false; }
+                byte[] payload = Encoding.ASCII.GetBytes("ping");
+                stream.Write(payload, 0, payload.Length);
+                byte[] response = new byte[512];
+                int r = stream.Read(response, 0, response.Length);
+                string text = Encoding.ASCII.GetString(response, 0, r);
+                return text.IndexOf("ok", StringComparison.Ordinal) >= 0;
+            }
+        }
+        finally { origin.Stop(); }
+    }
+}
+'@
+        }
+        $probe = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+        $probe.Start()
+        $testPort = [int]$probe.LocalEndpoint.Port
+        $probe.Stop()
+        $testState = Join-Path $TempRoot 'relay-state.json'
+        [IO.File]::WriteAllText($testState, '{"mode":"direct","failOpen":true,"activeUrl":""}', (New-Object Text.UTF8Encoding $false))
+        $relay = New-Object AIGuardFailoverRelay($testPort, $testState)
+        $relay.Start()
+        try {
+            Start-Sleep -Milliseconds 200
+            Assert-True (Test-FailoverRelayAlive -Port $testPort -TimeoutMs 500) '测试转发器未监听'
+            Assert-True ([AIGuardRelayLoopbackProbe]::Run($testPort)) '直连模式应能建立隧道'
+            [IO.File]::WriteAllText($testState, '{"mode":"proxy","failOpen":false,"activeUrl":"http://127.0.0.1:1"}', (New-Object Text.UTF8Encoding $false))
+            Assert-True ([AIGuardRelayLoopbackProbe]::Run($testPort)) '上游失效时应回落直连'
+            Assert-True ([long]$relay.DirectFallbacks -ge 1) '应记录上游失效回落'
+        } finally {
+            $relay.Stop()
+            $relay.Dispose()
+        }
     }
 
     Test-Case '回环代理地址规范化并拒绝非本机地址' {
@@ -554,7 +660,7 @@ secret: set-your-secret
     }
 
     Test-Case '需要中文的脚本保留 UTF-8 BOM' {
-        foreach ($relative in @('launcher.ps1', 'app\GuardApp.ps1', 'modules\GitHub.ps1', 'modules\ProxyFailover.ps1', 'modules\ConnectionGuard.ps1', 'tests\run-tests.ps1')) {
+        foreach ($relative in @('launcher.ps1', 'app\GuardApp.ps1', 'modules\GitHub.ps1', 'modules\FailoverRelay.ps1', 'modules\ProxyFailover.ps1', 'modules\ConnectionGuard.ps1', 'tests\run-tests.ps1')) {
             $path = Join-Path $Root $relative
             $bytes = [IO.File]::ReadAllBytes($path)
             $bom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
@@ -608,6 +714,24 @@ secret: set-your-secret
         Assert-True ($launcherText.Contains('Invoke-ConnectionGuard')) 'launcher 缺少断线自动切断'
         Assert-True ($appText.Contains('-EnsureProxy')) 'GuardApp 状态刷新未触发代理容错'
         Assert-True ($appText.Contains('KillSwitchStatus')) 'GuardApp 未展示断线自动切断状态'
+    }
+
+    Test-Case '代理容错与固定端口转发随登录自启，不依赖主界面' {
+        $proxyText = [IO.File]::ReadAllText((Join-Path $Root 'modules\ProxyFailover.ps1'), [Text.Encoding]::UTF8)
+        $guardText = [IO.File]::ReadAllText((Join-Path $Root 'modules\ConnectionGuard.ps1'), [Text.Encoding]::UTF8)
+        $launcherText = [IO.File]::ReadAllText((Join-Path $Root 'launcher.ps1'), [Text.Encoding]::UTF8)
+        $relayText = [IO.File]::ReadAllText((Join-Path $Root 'modules\FailoverRelay.ps1'), [Text.Encoding]::UTF8)
+        foreach ($token in @('AI-Desktop-Guard-Relay', 'AI-Desktop-Guard-ProxyStartup', 'start-relay.vbs', 'start-proxy-ensure.vbs', 'Ensure-FailoverRelay')) {
+            Assert-True ($proxyText.Contains($token)) "ProxyFailover 缺少登录自启/转发接线：$token"
+        }
+        Assert-True ($launcherText.Contains("'relay'")) 'launcher 缺少 relay 动作'
+        Assert-True ($launcherText.Contains('FailoverRelay.ps1')) 'launcher 未加载 FailoverRelay.ps1'
+        Assert-True ($guardText.Contains('Ensure-FailoverRelay')) '断线守护未在启动时拉起固定端口转发'
+        Assert-True ($guardText.Contains('Start-ConnectionGuardFailover')) '断线守护未在启动时触发代理巡检'
+        Assert-True ($relayText.Contains('Local\AI-Desktop-Guard-FailoverRelay')) '转发器缺少单实例互斥锁'
+        Assert-True ($relayText.Contains('_upstreamBlockedUntilTicks')) '转发器缺少上游失效后的快速回落'
+        Assert-True (Test-Path (Join-Path $Root 'bin\start-relay.vbs')) '缺少 start-relay.vbs'
+        Assert-True (Test-Path (Join-Path $Root 'bin\start-proxy-ensure.vbs')) '缺少 start-proxy-ensure.vbs'
     }
 
     Test-Case '最小化收起到系统托盘，不常驻任务栏' {

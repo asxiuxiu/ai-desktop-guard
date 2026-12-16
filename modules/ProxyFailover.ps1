@@ -34,6 +34,18 @@ public static class GuardEnvBroadcast {
     try { [GuardEnvBroadcast]::Broadcast() } catch { }
 }
 
+function Get-FailoverEnvProxyUrl {
+    param([string]$ActiveUrl = '')
+    if (Get-Command Get-FailoverRelayUrl -ErrorAction SilentlyContinue) {
+        $relayUrl = Get-FailoverRelayUrl
+        if ($relayUrl -and (Get-Command Test-FailoverRelayAlive -ErrorAction SilentlyContinue)) {
+            $relayPort = if (Get-Command Get-FailoverRelayPort -ErrorAction SilentlyContinue) { Get-FailoverRelayPort } else { 0 }
+            if ((Test-FailoverRelayAlive -Port $relayPort -TimeoutMs 250)) { return $relayUrl }
+        }
+    }
+    return $ActiveUrl
+}
+
 function Get-ProxyFailoverStatePath {
     if (-not $StateDir) { throw 'StateDir 未初始化。' }
     return (Join-Path $StateDir 'proxy-failover.json')
@@ -75,6 +87,7 @@ function Get-FailoverSettings {
         ProbeTimeoutSec        = 12
         ThrottleSeconds        = 15
         WatchIntervalMinutes   = 2
+        LocalProxyPort         = 15239
         PreferTools            = @('Veee', 'Clash Verge')
         ClashRegionNodePattern = '洛杉磯|洛杉矶|Los Angeles|California|加州|美国|美國|\bUS\b|United States'
         ExtraCandidates        = @()
@@ -184,6 +197,8 @@ function Get-ProxyFailoverStatus {
         candidates         = @($state.candidates)
         clash              = $state.clash
         discoveredEndpoints = @($state.discoveredEndpoints)
+        relayUrl           = if (Get-Command Get-FailoverRelayUrl -ErrorAction SilentlyContinue) { Get-FailoverRelayUrl } else { '' }
+        relayAlive         = if (Get-Command Test-FailoverRelayAlive -ErrorAction SilentlyContinue) { [bool](Test-FailoverRelayAlive -TimeoutMs 250) } else { $false }
     }
 }
 
@@ -346,6 +361,10 @@ function New-FailoverCandidate {
     )
     $info = Test-LoopbackProxyUrl $Url
     if (-not $info) { return $null }
+    if (Get-Command Get-FailoverRelayPort -ErrorAction SilentlyContinue) {
+        $relayPort = Get-FailoverRelayPort
+        if ($relayPort -gt 0 -and [int]$info.Port -eq $relayPort) { return $null }
+    }
     return [pscustomobject]@{
         Url         = $info.Url
         Host        = $info.Host
@@ -975,9 +994,10 @@ function Invoke-ClashRegionRescue {
 function Test-ProxyFailoverSinksConsistent {
     param([string]$Url, $Config)
     if (-not $Url) { return $false }
+    $expectedEnv = [string](Get-FailoverEnvProxyUrl -ActiveUrl $Url)
     foreach ($name in @($script:FailoverEnvNames)) {
         $value = [Environment]::GetEnvironmentVariable($name, 'User')
-        if ([string]$value -ne $Url) { return $false }
+        if ([string]$value -ne $expectedEnv) { return $false }
     }
     $routing = Get-RoutingBackup
     if ($routing -and [bool]$routing.active) {
@@ -1004,8 +1024,9 @@ function Apply-ProxyFailoverProxy {
     elseif ($Config.proxy.PSObject.Properties['socksUrl']) { $Config.proxy.socksUrl = '' }
     Save-Config $Config
 
+    $envUrl = [string](Get-FailoverEnvProxyUrl -ActiveUrl ([string]$Candidate.Url))
     $envValues = @{}
-    foreach ($name in @($script:FailoverEnvNames)) { $envValues[$name] = [string]$Candidate.Url }
+    foreach ($name in @($script:FailoverEnvNames)) { $envValues[$name] = if ($envUrl) { $envUrl } else { $null } }
     Set-FailoverUserEnvironment -Values $envValues
 
     $routing = Get-RoutingBackup
@@ -1061,8 +1082,9 @@ function Set-ProxyFailoverDirect {
             $ErrorActionPreference = $previousPreference
         }
     }
+    $directEnvUrl = [string](Get-FailoverEnvProxyUrl -ActiveUrl '')
     $clearValues = @{}
-    foreach ($name in @($script:FailoverEnvNames)) { $clearValues[$name] = $null }
+    foreach ($name in @($script:FailoverEnvNames)) { $clearValues[$name] = if ($directEnvUrl) { $directEnvUrl } else { $null } }
     Set-FailoverUserEnvironment -Values $clearValues
     $settings = Get-InternetSettings
     Set-ItemProperty -Path $settings.Path -Name ProxyEnable -Value 0 -Type DWord
@@ -1137,6 +1159,9 @@ function Invoke-ProxyFailover {
     $settings = Get-FailoverSettings
     $failState = Get-ProxyFailoverState
     if (-not $settings.Enabled) { return $failState }
+    if (Get-Command Ensure-FailoverRelay -ErrorAction SilentlyContinue) {
+        try { [void](Ensure-FailoverRelay -WaitMs 4000) } catch { Write-Log 'proxy-failover-warn' @{ message = ('本地容错转发启动失败：' + $_.Exception.Message) } }
+    }
     $now = Get-Date
     if (-not $Force -and $failState.lastProbeAt) {
         try {
@@ -1251,13 +1276,20 @@ function Invoke-ProxyFailover {
         }
     } else {
         $wasDirect = ($failState.mode -eq 'direct') -and [bool]$failState.failOpen
-        if (-not $wasDirect) {
+        $directEnvExpected = [string](Get-FailoverEnvProxyUrl -ActiveUrl '')
+        $directSinksOk = $true
+        foreach ($name in @($script:FailoverEnvNames)) {
+            if ([string][Environment]::GetEnvironmentVariable($name, 'User') -ne $directEnvExpected) { $directSinksOk = $false }
+        }
+        $directSystem = Get-InternetSettings
+        if ([int]$directSystem.ProxyEnable -eq 1 -or [string]$directSystem.AutoConfigUrl) { $directSinksOk = $false }
+        if (-not $wasDirect -or -not $directSinksOk) {
             $previousActiveUrl = [string]$failState.activeUrl
             Set-ProxyFailoverDirect -Config $config -FailState $failState -Reason $Reason
             $failState.lastSwitchAt = $now.ToString('o')
             $failState.lastSwitchFrom = $previousActiveUrl
             $failState.reason = $Reason
-            Write-Log 'proxy-failover-direct' @{ 'from' = $previousActiveUrl; mode = 'direct'; count = @($probed).Count; reason = $Reason }
+            Write-Log 'proxy-failover-direct' @{ 'from' = $previousActiveUrl; mode = 'direct'; count = @($probed).Count; reason = $Reason; env = $directEnvExpected; repair = [bool]($wasDirect -and -not $directSinksOk) }
         }
         if ($failState.activeUrl) { $failState.lastKnownUrl = [string]$failState.activeUrl }
         $failState.mode = 'direct'
@@ -1274,7 +1306,7 @@ function Invoke-ProxyFailover {
         if ($failState.mode -eq 'proxy') {
             Write-Host ("代理容错：{0} ({1} · {2} {3} · {4} ms) -> {5}" -f $failState.activeTool, $failState.activeCountry, $failState.activeRegion, $failState.activeIp, $(if ($selected) { $selected.LatencyMs } else { 0 }), $failState.activeUrl) -ForegroundColor Green
         } else {
-            Write-Host '代理容错：所有本机代理均不可用，已切换直连兜底（已清空用户代理变量并关闭系统代理；Kimi Code 与国内服务可直连使用）。' -ForegroundColor Yellow
+            Write-Host '代理容错：所有本机代理均不可用，已切换直连兜底（已关闭系统代理；代理环境变量走本机固定端口容错转发或已清空；Kimi Code 与国内服务可继续直连使用）。' -ForegroundColor Yellow
         }
         foreach ($p in @($probed)) {
             $stateText = if ($p.Reachable) { if ($p.RegionMatch) { '可用·地区匹配' } else { '可用·地区不符' } } else { '不可用' }
@@ -1295,13 +1327,21 @@ function Invoke-ProxyWatchInstall {
     $settings = Get-FailoverSettings
     if ($IntervalMinutes -le 0) { $IntervalMinutes = [int]$settings.WatchIntervalMinutes }
     if ($IntervalMinutes -lt 1) { $IntervalMinutes = 2 }
-    $launcher = Join-Path $ScriptRoot 'launcher.ps1'
+    $relayVbs = Join-Path $ScriptRoot 'bin\start-relay.vbs'
+    $ensureVbs = Join-Path $ScriptRoot 'bin\start-proxy-ensure.vbs'
+    if (-not (Test-Path $relayVbs)) { throw "缺少本地容错转发启动脚本：$relayVbs" }
+    if (-not (Test-Path $ensureVbs)) { throw "缺少代理容错启动脚本：$ensureVbs" }
     $taskName = Get-ProxyFailoverTaskName
-    $action = 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Action proxy-ensure -NonInteractive' -f $launcher
+    $action = 'wscript.exe "{0}"' -f $ensureVbs
     $output = & schtasks.exe /Create /TN $taskName /TR $action /SC MINUTE /MO $IntervalMinutes /F 2>&1
     if ($LASTEXITCODE -ne 0) { throw ("创建自动巡检任务失败：{0}" -f ($output -join ' ')) }
-    Write-Log 'proxy-watch-install' @{ count = $IntervalMinutes; mode = 'schtasks' }
+    $runPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    Set-ItemProperty -Path $runPath -Name 'AI-Desktop-Guard-Relay' -Value ('wscript.exe "' + $relayVbs + '"') -Type String
+    Set-ItemProperty -Path $runPath -Name 'AI-Desktop-Guard-ProxyStartup' -Value ('wscript.exe "' + $ensureVbs + '"') -Type String
+    $relayStarted = Ensure-FailoverRelay -WaitMs 4000
+    Write-Log 'proxy-watch-install' @{ count = $IntervalMinutes; mode = 'schtasks'; relay = [bool]$relayStarted; startup = 'run-key' }
     Write-Host ("已安装自动巡检任务 {0}，每 {1} 分钟检查一次本机代理并自动切换/直连兜底。" -f $taskName, $IntervalMinutes) -ForegroundColor Green
+    Write-Host '已安装登录自启：AI-Desktop-Guard-Relay（固定端口容错转发）与 AI-Desktop-Guard-ProxyStartup（登录后立即执行代理容错）。' -ForegroundColor Green
     return 0
 }
 
@@ -1311,19 +1351,41 @@ function Invoke-ProxyWatchRemove {
     if ($LASTEXITCODE -ne 0) {
         $text = ($output -join ' ')
         if ($text -match 'cannot find|找不到|ERROR: The system cannot find') {
-            Write-Host ("自动巡检任务 {0} 不存在。" -f $taskName) -ForegroundColor Yellow
-            return 0
+            Write-Host ("自动巡检任务 {0} 不存在，继续清理登录自启。" -f $taskName) -ForegroundColor Yellow
+        } else {
+            throw ("删除自动巡检任务失败：{0}" -f $text)
         }
-        throw ("删除自动巡检任务失败：{0}" -f $text)
     }
-    Write-Log 'proxy-watch-remove' @{ task = $taskName }
-    Write-Host ("已移除自动巡检任务 {0}。" -f $taskName) -ForegroundColor Green
+    $runPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    Remove-ItemProperty -Path $runPath -Name 'AI-Desktop-Guard-Relay' -ErrorAction SilentlyContinue
+    Remove-ItemProperty -Path $runPath -Name 'AI-Desktop-Guard-ProxyStartup' -ErrorAction SilentlyContinue
+    $failState = Get-ProxyFailoverState
+    $fallbackUrl = ''
+    if ($failState -and $failState.mode -eq 'proxy') { $fallbackUrl = [string]$failState.activeUrl }
+    $envValues = @{}
+    foreach ($name in @($script:FailoverEnvNames)) { $envValues[$name] = if ($fallbackUrl) { $fallbackUrl } else { $null } }
+    Set-FailoverUserEnvironment -Values $envValues
+    if (Get-Command Stop-FailoverRelayProcess -ErrorAction SilentlyContinue) { Stop-FailoverRelayProcess }
+    Write-Log 'proxy-watch-remove' @{ task = $taskName; relay = $false; startup = $false }
+    Write-Host ("已移除自动巡检任务 {0}、登录自启与本地容错转发。" -f $taskName) -ForegroundColor Green
     return 0
 }
 
 function Invoke-ProxyEnsureAction {
     param([switch]$Quiet)
-    $state = Invoke-ProxyFailover -Force -Quiet:$Quiet -Reason 'cli'
+    $mutex = New-Object System.Threading.Mutex($false, 'Local\AI-Desktop-Guard-ProxyEnsure')
+    $acquired = $false
+    try { $acquired = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $acquired = $true }
+    if (-not $acquired) {
+        try { $mutex.Dispose() } catch { }
+        return 0
+    }
+    try {
+        $state = Invoke-ProxyFailover -Force -Quiet:$Quiet -Reason 'cli'
+    } finally {
+        try { $mutex.ReleaseMutex() } catch { }
+        try { $mutex.Dispose() } catch { }
+    }
     return 0
 }
 
@@ -1335,6 +1397,13 @@ function Invoke-ProxyStatusAction {
     Write-Host ("  当前出口：{0}  {1}" -f $status.ActiveTool, $status.ActiveUrl) -ForegroundColor Gray
     if ($status.ActiveCountry) { Write-Host ("  出口地区：{0}, {1}" -f $status.ActiveRegion, $status.ActiveCountry) -ForegroundColor Gray }
     Write-Host ("  上次探测：{0}    上次切换：{1}" -f $status.LastProbeAt, $status.LastSwitchAt) -ForegroundColor DarkGray
+    if (Get-Command Get-FailoverRelayStatus -ErrorAction SilentlyContinue) {
+        $relay = Get-FailoverRelayStatus
+        Write-Host ("  本地容错转发：{0} {1}" -f $relay.url, $(if ($relay.alive) { '运行中' } else { '未运行' })) -ForegroundColor $(if ($relay.alive) { 'Green' } else { 'Yellow' })
+        if ($relay.alive) {
+            Write-Host ("    总连接 {0} · 走上游 {1} · 直连 {2} · 上游失效回落 {3}" -f $relay.totalConnections, $relay.upstreamConnections, $relay.directConnections, $relay.directFallbacks) -ForegroundColor DarkGray
+        }
+    }
     if ($status.AttemptedUrl) { Write-Host ("  配置中的代理：{0}" -f $status.AttemptedUrl) -ForegroundColor DarkGray }
     if (@($status.Candidates).Count -gt 0) {
         Write-Host '  候选探测：' -ForegroundColor DarkGray

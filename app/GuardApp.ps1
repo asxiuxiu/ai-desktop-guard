@@ -393,7 +393,7 @@ function Apply-Header($Status) {
         Set-Text $ui.HeroRegion ("{0}, {1}" -f $Status.ip.region, $Status.ip.country)
     } else {
         Set-Text $ui.HeroRegion '地区未知'
-        if ($failOpen) { Set-Text $ui.HeroSub '直连兜底：Kimi Code / 国内服务可用，代理恢复后自动切回' }
+        if ($failOpen) { Set-Text $ui.HeroSub '直连兜底：固定端口容错转发已生效，代理恢复后自动切回' }
     }
     if ($Status.routing.Enabled) {
         Set-Text $ui.HeroRoute $(if ($Status.routing.Effective) { "智能分流 · $($Status.routing.Domains.Count) 域名 + $($Status.routing.Suffixes.Count) 后缀" } else { '分流规则待修复' })
@@ -428,7 +428,7 @@ function Apply-Tiles($Status) {
     $items = New-Object System.Collections.ArrayList
     $fo = $Status.failover; $failOpen = [bool]($fo -and $fo.failOpen)
     $failLabel = if ($Status.proxy.ok) { '已连接' } elseif ($failOpen) { '直连兜底' } else { '不可用' }
-    $failHint = if ($Status.proxy.ok) { if ($fo) { "$($fo.activeTool) · $($Status.proxy.url)" } else { $Status.proxy.url } } elseif ($failOpen) { 'Kimi Code / 国内服务直连可用' } else { $Status.proxy.url }
+    $failHint = if ($Status.proxy.ok) { if ($fo) { "$($fo.activeTool) · $($Status.proxy.url)" } else { $Status.proxy.url } } elseif ($failOpen) { '固定端口容错转发直连可用' } else { $Status.proxy.url }
     $failDot = if ($Status.proxy.ok) { '#48B995' } elseif ($failOpen) { '#E5AA45' } else { '#E9778B' }
     [void]$items.Add([pscustomobject]@{ Label = 'AI 代理链路'; Value = $failLabel; Hint = $failHint; Dot = $failDot })
     [void]$items.Add([pscustomobject]@{ Label = '出口地区'; Value = $(if ($Status.ip) { "$($Status.ip.region), $($Status.ip.country)" } else { '—' }); Hint = $(if ($Status.ip) { $Status.ip.ip } else { '无法读取' }); Dot = '#8D7FE1' })
@@ -696,7 +696,7 @@ function Complete-Job {
 }
 $script:Timer.Add_Tick({ if ($script:Job) { Complete-Job } }); $script:Timer.Start()
 
-$eventNames = @{ 'launch-ok' = '启动成功'; 'launch-blocked' = '启动被拦截'; 'launch-failed' = '启动失败'; 'launch-abort-region' = '地区变化中止'; 'launch-not-detected' = '未检测到窗口'; doctor = '环境体检'; align = '系统对齐'; restore = '恢复系统'; 'lock-install' = '安装网络锁'; 'lock-remove' = '移除网络锁'; 'trust-region' = '记录可信地区'; 'route-enable' = '启用智能分流'; 'route-disable' = '关闭智能分流'; 'route-add' = '添加直连域名'; 'route-remove' = '移除直连域名'; 'route-test' = '分流自检'; 'proxy-save' = '保存代理端口'; 'proxy-failover-switch' = '代理自动切换'; 'proxy-failover-recover' = '代理恢复'; 'proxy-failover-direct' = '直连兜底'; 'proxy-failover-repair' = '分流修复'; 'proxy-failover-restore' = '恢复代理配置'; 'proxy-failover-warn' = '代理容错提醒'; 'proxy-failover-error' = '代理容错错误'; 'proxy-watch-install' = '安装自动巡检'; 'proxy-watch-remove' = '移除自动巡检'; 'kill-switch-start' = '启动断线守护'; 'kill-switch-stop' = '停止断线守护'; 'kill-switch-kill' = '断线切断应用'; 'kill-switch-failover' = '断线触发切换'; 'kill-switch-install' = '安装断线守护'; 'kill-switch-remove' = '移除断线守护'; 'github-optimize' = 'GitHub 一键优化'; 'github-test' = 'GitHub 链路测试'; 'github-restore' = '恢复 GitHub 配置'; activate = '激活应用'; fatal = '错误' }
+$eventNames = @{ 'launch-ok' = '启动成功'; 'launch-blocked' = '启动被拦截'; 'launch-failed' = '启动失败'; 'launch-abort-region' = '地区变化中止'; 'launch-not-detected' = '未检测到窗口'; doctor = '环境体检'; align = '系统对齐'; restore = '恢复系统'; 'lock-install' = '安装网络锁'; 'lock-remove' = '移除网络锁'; 'trust-region' = '记录可信地区'; 'route-enable' = '启用智能分流'; 'route-disable' = '关闭智能分流'; 'route-add' = '添加直连域名'; 'route-remove' = '移除直连域名'; 'route-test' = '分流自检'; 'proxy-save' = '保存代理端口'; 'proxy-failover-switch' = '代理自动切换'; 'proxy-failover-recover' = '代理恢复'; 'proxy-failover-direct' = '直连兜底'; 'proxy-failover-repair' = '分流修复'; 'proxy-failover-restore' = '恢复代理配置'; 'proxy-failover-warn' = '代理容错提醒'; 'proxy-failover-error' = '代理容错错误'; 'proxy-watch-install' = '安装自动巡检'; 'proxy-watch-remove' = '移除自动巡检'; 'relay-start' = '容错转发启动'; 'relay-stop' = '容错转发停止'; 'relay-error' = '容错转发错误'; 'kill-switch-start' = '启动断线守护'; 'kill-switch-startup-failover' = '开机代理容错'; 'kill-switch-stop' = '停止断线守护'; 'kill-switch-kill' = '断线切断应用'; 'kill-switch-failover' = '断线触发切换'; 'kill-switch-install' = '安装断线守护'; 'kill-switch-remove' = '移除断线守护'; 'github-optimize' = 'GitHub 一键优化'; 'github-test' = 'GitHub 链路测试'; 'github-restore' = '恢复 GitHub 配置'; activate = '激活应用'; fatal = '错误' }
 $logKeyNames = @{ app = '应用'; ip = 'IP'; timezone = '时区'; country = '国家'; region = '地区'; domain = '域名'; domains = '域名数'; proxy = '代理'; from = '原代理'; to = '新代理'; tool = '工具'; mode = '模式'; reason = '原因'; message = '信息'; failures = '失败项'; count = '数量'; version = '版本'; ok = '结果'; error = '错误'; kimi = 'Kimi'; claude = 'Claude'; httpsMs = 'HTTPS ms'; sshMs = 'SSH ms'; sshRoute = 'SSH 通道' }
 function Format-LogDetail($Entry) {
     $parts = @()

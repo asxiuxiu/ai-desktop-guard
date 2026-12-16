@@ -104,7 +104,8 @@
                      "clashRegionNodePattern":  "洛杉磯|洛杉矶|Los Angeles|California|加州|美国|美國|\\bUS\\b|United States",
                      "extraCandidates":  [
 
-                                         ]
+                                         ],
+                     "localProxyPort":  15239
                  },
     "connectionGuard":  {
                             "enabled":  true,

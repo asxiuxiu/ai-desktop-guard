@@ -1,7 +1,7 @@
 ﻿#requires -Version 5.1
 [CmdletBinding()]
 param(
-    [ValidateSet('menu', 'launch', 'doctor', 'status', 'align', 'restore', 'lock-install', 'lock-remove', 'trust-ip', 'trust-region', 'route-enable', 'route-disable', 'route-add', 'route-remove', 'route-test', 'proxy-save', 'proxy-ensure', 'proxy-status', 'proxy-restore', 'proxy-watch-install', 'proxy-watch-remove', 'watchdog', 'kill-switch-install', 'kill-switch-remove', 'kill-switch-status', 'github-optimize', 'github-test', 'github-restore', 'logs', 'install-shortcuts', 'open-config')]
+    [ValidateSet('menu', 'launch', 'doctor', 'status', 'align', 'restore', 'lock-install', 'lock-remove', 'trust-ip', 'trust-region', 'route-enable', 'route-disable', 'route-add', 'route-remove', 'route-test', 'proxy-save', 'proxy-ensure', 'proxy-status', 'proxy-restore', 'proxy-watch-install', 'proxy-watch-remove', 'relay', 'watchdog', 'kill-switch-install', 'kill-switch-remove', 'kill-switch-status', 'github-optimize', 'github-test', 'github-restore', 'logs', 'install-shortcuts', 'open-config')]
     [string]$Action = 'menu',
 
     [ValidateSet('claude', 'codex')]
@@ -2020,8 +2020,9 @@ function Invoke-ProxySave {
     $config = Get-Config
     $config.proxy.url = $url
     Save-Config $config
+    $envUrl = [string](Get-FailoverEnvProxyUrl -ActiveUrl $url)
     $envValues = @{}
-    foreach ($name in @($script:FailoverEnvNames)) { $envValues[$name] = $url }
+    foreach ($name in @($script:FailoverEnvNames)) { $envValues[$name] = if ($envUrl) { $envUrl } else { $null } }
     Set-FailoverUserEnvironment -Values $envValues
     $settings = Get-InternetSettings
     if ((Get-RoutingStatus).Enabled) {
@@ -2215,6 +2216,7 @@ function Show-Menu {
 # 入口
 # ---------------------------------------------------------------------------
 
+. (Join-Path $ScriptRoot 'modules\FailoverRelay.ps1')
 . (Join-Path $ScriptRoot 'modules\ProxyFailover.ps1')
 . (Join-Path $ScriptRoot 'modules\ConnectionGuard.ps1')
 
@@ -2299,6 +2301,7 @@ try {
         }
         'proxy-watch-install' { exit (Invoke-ProxyWatchInstall) }
         'proxy-watch-remove' { exit (Invoke-ProxyWatchRemove) }
+        'relay' { exit (Invoke-FailoverRelay) }
         'watchdog' { exit (Invoke-ConnectionGuard) }
         'kill-switch-install' { exit (Invoke-KillSwitchInstall) }
         'kill-switch-remove' { exit (Invoke-KillSwitchRemove) }

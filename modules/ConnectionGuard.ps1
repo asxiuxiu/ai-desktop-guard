@@ -254,10 +254,28 @@ function Invoke-ConnectionGuard {
     $lastProcessPoll = [datetime]::MinValue
     $lastStateWrite = [datetime]::MinValue
     $runtime = @{ Proc = $null; LastAt = [datetime]::MinValue }
+    $lastRelayCheck = [datetime]::MinValue
     if (-not $Once) { Write-Log 'kill-switch-start' @{ pid = $selfPid } }
+    if (-not $Once) {
+        try {
+            if (Get-Command Ensure-FailoverRelay -ErrorAction SilentlyContinue) { [void](Ensure-FailoverRelay -WaitMs 3500) }
+        } catch { }
+        try {
+            $startupFailover = Start-ConnectionGuardFailover
+            if ($startupFailover) { Write-Log 'kill-switch-startup-failover' @{ pid = $startupFailover.Id } }
+        } catch { }
+    }
     try {
         while ($true) {
             $now = Get-Date
+            if (($now - $lastRelayCheck).TotalSeconds -ge 30) {
+                $lastRelayCheck = $now
+                try {
+                    if ((Get-Command Test-FailoverRelayAlive -ErrorAction SilentlyContinue) -and (Get-Command Ensure-FailoverRelay -ErrorAction SilentlyContinue)) {
+                        if (-not (Test-FailoverRelayAlive -TimeoutMs 250)) { [void](Ensure-FailoverRelay -WaitMs 3000) }
+                    }
+                } catch { }
+            }
             $settings = Get-ConnectionGuardSettings
             $config = Get-Config
             $failState = Get-ProxyFailoverState
