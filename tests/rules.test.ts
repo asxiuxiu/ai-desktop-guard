@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import vm from 'node:vm';
 import defaultConfig from '../config.json';
 import { normalizeDomain, normalizeProxyUrl, regionKey, regionName } from '../src/shared/utils';
-import { appBypassRules, generatePac, loadRules, noProxyRules, routeForHost } from '../src/main/rules';
+import { appBypassRules, dnsResolverRules, generatePac, loadRules, noProxyRules, routeForHost } from '../src/main/rules';
 
 const config = structuredClone(defaultConfig);
 const rules = loadRules(config, process.cwd());
@@ -46,6 +46,14 @@ describe('路由规则与 PAC', () => {
     expect(bypass).not.toContain('github.com');
     expect(bypass.join(';').length).toBeLessThan(8000);
     expect(noProxyRules(config, rules).join(',').length).toBeLessThan(8000);
+  });
+  it('禁止代理目标本机解析并保留直连白名单解析', () => {
+    const bypass = appBypassRules(config, rules);
+    const resolver = dnsResolverRules(bypass);
+    expect(resolver).toContain('MAP * ~NOTFOUND');
+    expect(resolver).toContain('EXCLUDE *.kimi.com');
+    expect(resolver).toContain('EXCLUDE *.cn');
+    expect(resolver.length).toBeLessThan(8000);
   });
   it('生成的 PAC 可在 JavaScript 引擎中执行', () => {
     const pac = generatePac(rules, 'http://127.0.0.1:15236');

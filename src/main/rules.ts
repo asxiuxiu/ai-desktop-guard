@@ -44,3 +44,6 @@ export function systemBypassRules(config: GuardConfig, rules: RuleSet): string[]
 export function noProxyRules(config: GuardConfig, rules: RuleSet): string[] {
   return unique(['localhost', '127.0.0.1', '::1', ...config.routing.directDomains, ...rules.custom, ...rules.suffixes.map(suffix => `.${suffix}`)]);
 }
+export function dnsResolverRules(bypass: string[]): string {
+  return ['MAP * ~NOTFOUND', ...bypass.filter(rule => rule !== '<local>').map(rule => `EXCLUDE ${rule}`)].join(',');
+}

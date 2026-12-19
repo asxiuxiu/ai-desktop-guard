@@ -36,7 +36,8 @@ export class GuardService {
     const checks = [
       { name: '代理端口', status: 'PASS' as const, detail: '127.0.0.1:15236 可连接' },
       { name: '出口 IP', status: 'PASS' as const, detail: 'California, US · America/Los_Angeles' },
-      { name: 'DNS 出口', status: 'PASS' as const, detail: '192.0.2.10 · United States' },
+      { name: 'AI DNS 保护', status: 'PASS' as const, detail: '目标域名由 HTTP 代理远端解析' },
+      { name: '本机 DNS 出口', status: 'INFO' as const, detail: '192.0.2.10 · United States' },
       { name: '地区一致', status: 'INFO' as const, detail: '首次成功启动后记录当前地区' },
       { name: '系统时区', status: 'WARN' as const, detail: '当前 Asia/Shanghai，应为 America/Los_Angeles' },
       { name: '单实例', status: 'PASS' as const, detail: '未运行' },
