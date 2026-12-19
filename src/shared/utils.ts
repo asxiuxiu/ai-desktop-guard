@@ -38,6 +38,7 @@ export function regionName(ip: Pick<IpInfo, 'country' | 'region'> | null): strin
   if (!ip) return '未知地区';
   return ip.region ? `${ip.region}, ${ip.country}` : ip.country;
 }
+export function normalizeLocale(value: string): string { return value.trim().replace(/_/g, '-'); }
 export function unique<T>(values: T[]): T[] { return [...new Set(values)]; }
 export function delay(ms: number): Promise<void> { return new Promise(resolve => setTimeout(resolve, ms)); }
 export function formatError(error: unknown): string { return error instanceof Error ? error.message : String(error); }

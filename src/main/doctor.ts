@@ -1,5 +1,5 @@
 import type { AppKey, AppStatus, CheckItem, GuardConfig, LocalAppInfo, NetworkLockStatus, SystemStatus, TrustedRegion } from '../shared/types';
-import { regionKey, regionName } from '../shared/utils';
+import { normalizeLocale, regionKey, regionName } from '../shared/utils';
 import type { PlatformAdapter } from './platform';
 import type { EnvironmentProbe } from './probe';
 
@@ -41,7 +41,7 @@ export function buildChecks(
   }
   const timezoneMatches = system.timezone === system.expectedTimezone;
   add('系统时区', timezoneMatches ? 'PASS' : config.system.requireTimezoneMatch ? 'FAIL' : 'WARN', timezoneMatches ? system.timezone : `当前 ${system.timezone}，应为 ${system.expectedTimezone}`);
-  if (system.culture === system.expectedCulture) add('系统区域', 'PASS', system.culture);
+  if (normalizeLocale(system.culture) === normalizeLocale(system.expectedCulture)) add('系统区域', 'PASS', system.culture);
   else if (config.system.warnOnCultureMismatch) add('系统区域', 'WARN', `当前 ${system.culture}，建议 ${system.expectedCulture}；HTTP 语言已由启动参数对齐`);
   if (system.geoId != null) add('系统国家', system.geoId === system.expectedGeoId ? 'PASS' : 'WARN', `GeoId ${system.geoId}，建议 ${system.expectedGeoId}`);
   add('单实例', running ? 'WARN' : 'PASS', running ? `检测到 ${running} 个主进程，重启后新参数才会生效` : '未运行');

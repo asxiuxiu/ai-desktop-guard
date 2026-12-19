@@ -4,7 +4,7 @@ import os from 'node:os';
 import type { AppKey, GuardConfig, LocalAppInfo, LocalProcess, NetworkLockStatus, SystemProxySettings, SystemStatus } from '../shared/types';
 import type { PlatformAdapter } from './platform';
 import { run, safeRun } from './process';
-import { delay, normalizeProxyUrl } from '../shared/utils';
+import { delay, normalizeLocale, normalizeProxyUrl } from '../shared/utils';
 
 const appNames: Record<AppKey, string[]> = { claude: ['Claude'], codex: ['Codex', 'ChatGPT'] };
 const envNames = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'];
@@ -23,7 +23,7 @@ export class DarwinPlatform implements PlatformAdapter {
     const localeResult = await safeRun('defaults', ['read', '-g', 'AppleLocale']);
     return {
       timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-      culture: localeResult.stdout || Intl.DateTimeFormat().resolvedOptions().locale.replace('_', '-'),
+      culture: normalizeLocale(localeResult.stdout || Intl.DateTimeFormat().resolvedOptions().locale),
       geoId: null, expectedTimezone: config.expected.timezone,
       expectedCulture: config.expected.locale, expectedGeoId: config.expected.geoId,
     };

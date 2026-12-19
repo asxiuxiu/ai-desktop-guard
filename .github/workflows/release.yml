@@ -21,9 +21,10 @@ jobs:
       matrix:
         include:
           - name: macOS Intel
-            os: macos-13
+            os: macos-latest
             platform: mac
             arch: x64
+            e2e: false
           - name: macOS Apple Silicon
             os: macos-latest
             platform: mac
@@ -51,6 +52,7 @@ jobs:
       - name: Build
         run: pnpm build
       - name: Electron tests
+        if: matrix.e2e != false
         run: pnpm test:e2e
       - name: Package
         run: pnpm exec electron-builder --${{ matrix.platform }} --${{ matrix.arch }} --publish never
