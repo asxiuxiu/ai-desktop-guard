@@ -46,7 +46,7 @@ export class GuardService {
     const apps = { claude: app('claude'), codex: app('codex') };
     const issueMode = process.env.AIGUARD_TEST_ISSUES === '1';
     if (issueMode) {
-      Object.assign(apps.claude, { installed: false, version: '', failures: 1, warnings: 0, checks: [{ name: '应用安装', status: 'FAIL', detail: '未安装 Claude' }], error: '未安装 Claude' });
+      Object.assign(apps.claude, { installed: false, version: '', failures: 0, warnings: 0, checks: [{ name: '应用安装', status: 'INFO', detail: '未在 /Applications 或用户 Applications 中找到 Claude；按需安装即可，不影响其他应用与当前代理保护' }], error: null });
       Object.assign(apps.codex, { failures: 2, warnings: 0, checks: [...checks, { name: '出口 IP', status: 'FAIL', detail: 'CN / Asia/Shanghai；要求 US / America/Los_Angeles' }, { name: '系统时区', status: 'FAIL', detail: '当前 Asia/Shanghai，应为 America/Los_Angeles' }] });
     }
     const enabled = routing.active === true;
@@ -61,7 +61,7 @@ export class GuardService {
       ip, fraud: { score: 12, hosting: false, proxyFlag: true, isp: 'Test Network' }, dns: { ip: '192.0.2.10', geo: 'United States', country: 'US' }, skew: 1, direct: { ...ip, ip: '198.51.100.8', country: 'CN', countryName: 'China', region: 'Shanghai', timezone: 'Asia/Shanghai' },
       system: { timezone: 'Asia/Shanghai', culture: 'zh-CN', geoId: null, expectedTimezone: config.expected[this.platform.kind === 'win32' ? 'windowsTimezone' : 'timezone'], expectedCulture: config.expected.locale, expectedGeoId: config.expected.geoId },
       firewall: { mode: this.platform.kind === 'darwin' ? 'audit' : 'firewall', enabled: false, rules: 0, detail: this.platform.kind === 'darwin' ? '断线切断与直连连接审计已启用' : '未安装（可选，默认无需开启）' },
-      apps, health: { fail: issueMode ? 3 : 0, warn: issueMode ? 0 : 2 }, cached: false,
+      apps, health: { fail: issueMode ? 2 : 0, warn: issueMode ? 0 : 2 }, cached: false,
     };
   }
   async status(refresh = false): Promise<GuardStatus> {

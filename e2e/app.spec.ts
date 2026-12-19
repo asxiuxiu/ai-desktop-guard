@@ -25,6 +25,8 @@ test.afterEach(async () => {
 
 test('五个页面、主题切换和分流域名管理可用', async ({}, testInfo) => {
   await expect(page.getByText('环境处于受控状态')).toBeVisible();
+  await page.locator('.home-page .page-heading').getByRole('button', { name: '刷新状态', exact: true }).click();
+  await expect(page.getByRole('status')).toContainText('状态已刷新');
   await page.getByRole('button', { name: '检查更新', exact: true }).click();
   await expect(page.getByRole('dialog', { name: '检查更新' })).toBeVisible();
   await expect(page.getByText('当前已经是最新版本')).toBeVisible();
@@ -59,6 +61,9 @@ test('五个页面、主题切换和分流域名管理可用', async ({}, testIn
 
 test('阻断时显示修复入口，修复完成后恢复启动按钮', async ({}, testInfo) => {
   await expect(page.getByRole('button', { name: '获取 Claude', exact: true })).toBeVisible();
+  await expect(page.locator('.topbar-health')).toContainText('2 项阻断');
+  await expect(page.locator('.app-card[data-app="claude"]')).toContainText('未安装 · 可选');
+  await expect(page.locator('.app-card[data-app="claude"] .badge')).toHaveAttribute('data-tone', 'neutral');
   await page.screenshot({ path: testInfo.outputPath('repair-before.png') });
   await expect(page.getByRole('button', { name: '一键修复 Codex', exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: '启动 Codex', exact: true })).toHaveCount(0);

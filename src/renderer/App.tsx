@@ -45,10 +45,16 @@ export default function App() {
     if (toastTimer.current) clearTimeout(toastTimer.current);
     setToast({ text, ok }); toastTimer.current = setTimeout(() => setToast(null), 3600);
   }, []);
-  const refresh = useCallback(async () => {
-    try { setStatus(await window.aiguard.getStatus(true)); setFatal(''); }
-    catch (error) { notify(error instanceof Error ? error.message : String(error), false); }
+  const loadStatus = useCallback(async () => {
+    try { setStatus(await window.aiguard.getStatus(true)); setFatal(''); return true; }
+    catch (error) { notify(error instanceof Error ? error.message : String(error), false); return false; }
   }, [notify]);
+  const refresh = useCallback(async () => {
+    setBusy('refresh');
+    try {
+      if (await loadStatus()) notify('状态已刷新', true);
+    } finally { setBusy(''); }
+  }, [loadStatus, notify]);
   useEffect(() => {
     let active = true;
     void (async () => {
@@ -67,13 +73,13 @@ export default function App() {
     try {
       const result = await window.aiguard.invoke(action, payload);
       notify(result.message, result.ok);
-      await refresh();
+      await loadStatus();
       return result;
     } catch (error) {
       const result = { ok: false, message: error instanceof Error ? error.message : String(error) };
       notify(result.message, false); return result;
     } finally { setBusy(''); }
-  }, [notify, refresh]);
+  }, [notify, loadStatus]);
   const confirm = useCallback((options: ConfirmOptions) => new Promise<boolean>(resolve => {
     confirmResolver.current = resolve; setConfirmState(options);
   }), []);
@@ -107,7 +113,7 @@ export default function App() {
       {status ? <span className="topbar-health" data-tone={health.tone}><span className="status-dot" />{health.text}</span> : null}
       <button className="icon-button update-button" data-available={updateAvailable} aria-label="检查更新" title="检查 GitHub 更新" onClick={() => setUpdateOpen(true)}><Icon name="download" /></button>
       <button className="icon-button" aria-label="切换明暗主题" title="切换明暗主题" onClick={() => void toggleTheme()}><Icon name={preferences.theme === 'dark' ? 'sun' : 'moon'} /></button>
-      <button className="icon-button" aria-label="刷新状态" title="刷新状态" disabled={busy === 'refresh'} onClick={() => { setBusy('refresh'); void refresh().finally(() => setBusy('')); }}><Icon name="refresh" /></button>
+      <button className="icon-button" aria-label="刷新状态" title="刷新状态" disabled={busy === 'refresh'} onClick={() => void refresh()}><Icon name="refresh" /></button>
     </header>
     <div className="shell-body">
       <nav className="rail" aria-label="主导航">

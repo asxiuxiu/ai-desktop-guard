@@ -62,8 +62,8 @@ export async function appStatus(
     regionChanged: false, failures: 0, warnings: 0, checks: [], error: info.error ?? null,
   };
   if (!info.installed) {
-    base.checks = [{ name: '应用安装', status: 'FAIL', detail: info.error ?? '应用未安装' }];
-    base.failures = 1;
+    base.error = null;
+    base.checks = [{ name: '应用安装', status: 'INFO', detail: `${info.error ?? `${info.name} 未安装`}；按需安装即可，不影响其他应用与当前代理保护` }];
     return base;
   }
   const processes = await platform.getProcesses(key, config);
