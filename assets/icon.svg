@@ -1,8 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="112" fill="#2d2c2b"/>
-  <rect x="18" y="18" width="476" height="476" rx="96" fill="none" stroke="#454543" stroke-width="4"/>
-  <path d="M256 91 118 146v94c0 78 54 132 138 175 84-43 138-97 138-175v-94L256 91Z" fill="#373635" stroke="#f2f2f0" stroke-width="18" stroke-linejoin="round"/>
-  <path d="M256 151v191M199 207l57-31 57 31M194 265l62 37 62-37" fill="none" stroke="#f2f2f0" stroke-width="17" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="365" cy="353" r="50" fill="#83d5a5" stroke="#2d2c2b" stroke-width="12"/>
-  <path d="m342 353 15 15 31-34" fill="none" stroke="#252624" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <rect x="112" y="112" width="800" height="800" rx="176" fill="#2d2c2b"/>
+  <rect x="130" y="130" width="764" height="764" rx="160" fill="none" stroke="#454543" stroke-width="6"/>
+  <g transform="translate(112 112) scale(1.5625)">
+    <path d="M256 91 118 146v94c0 78 54 132 138 175 84-43 138-97 138-175v-94L256 91Z" fill="#373635" stroke="#f2f2f0" stroke-width="18" stroke-linejoin="round"/>
+    <path d="M256 151v191M199 207l57-31 57 31M194 265l62 37 62-37" fill="none" stroke="#f2f2f0" stroke-width="17" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="365" cy="353" r="50" fill="#83d5a5" stroke="#2d2c2b" stroke-width="12"/>
+    <path d="m342 353 15 15 31-34" fill="none" stroke="#252624" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
 </svg>
