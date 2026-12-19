@@ -15,10 +15,10 @@
     "test:e2e": "playwright test",
     "test:real:mac": "node scripts/verify-macos.mjs",
     "start": "electron .",
-    "package": "pnpm build && electron-builder --dir",
-    "package:mac": "pnpm build && electron-builder --mac --x64 --arm64",
-    "package:win": "pnpm build && electron-builder --win --x64",
-    "dist": "pnpm build && electron-builder --mac --win"
+    "package": "pnpm build && electron-builder --dir --publish never",
+    "package:mac": "pnpm build && electron-builder --mac --x64 --arm64 --publish never",
+    "package:win": "pnpm build && electron-builder --win --x64 --publish never",
+    "dist": "pnpm build && electron-builder --mac --win --publish never"
   },
   "dependencies": {
     "react": "19.0.0",

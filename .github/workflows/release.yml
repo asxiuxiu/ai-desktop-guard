@@ -53,7 +53,15 @@ jobs:
       - name: Electron tests
         run: pnpm test:e2e
       - name: Package
-        run: pnpm exec electron-builder --${{ matrix.platform }} --${{ matrix.arch }}
+        run: pnpm exec electron-builder --${{ matrix.platform }} --${{ matrix.arch }} --publish never
+      - name: Upload Electron diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: electron-diagnostics-${{ matrix.platform }}-${{ matrix.arch }}
+          path: test-results/
+          if-no-files-found: ignore
+          retention-days: 2
       - name: Upload package
         uses: actions/upload-artifact@v4
         with:

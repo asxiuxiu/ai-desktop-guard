@@ -73,8 +73,16 @@ test('启动确认与窗口窄屏布局可用', async () => {
   await expect(page.getByRole('status')).toContainText('Claude 已使用当前代理');
   await page.setViewportSize({ width: 760, height: 700 });
   await expect(page.locator('.app-grid')).toHaveCSS('grid-template-columns', /.+/);
-  const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
-  expect(overflow).toBe(false);
+  const layout = await page.evaluate(() => {
+    const width = document.documentElement.clientWidth;
+    const offenders = Array.from(document.querySelectorAll<HTMLElement>('body *')).flatMap(element => {
+      const rect = element.getBoundingClientRect();
+      if (rect.width && (rect.right > width + 1 || rect.left < -1)) return [{ tag: element.tagName, className: element.className, left: Math.round(rect.left), right: Math.round(rect.right), viewport: width }];
+      return [];
+    }).slice(0, 12);
+    return { overflow: document.documentElement.scrollWidth > width, offenders };
+  });
+  expect(layout).toEqual({ overflow: false, offenders: [] });
   await page.getByRole('button', { name: '智能分流', exact: true }).click();
   await page.getByRole('textbox', { name: '搜索域名' }).fill('kimi.com');
   await expect(page.locator('.rule-row').filter({ hasText: 'kimi.com' }).first()).toBeVisible();
