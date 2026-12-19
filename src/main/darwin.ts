@@ -31,10 +31,30 @@ function readSystemTimezone(): string {
   } catch { /* 回退到 Node 时区结果 */ }
   return Intl.DateTimeFormat().resolvedOptions().timeZone;
 }
+function timezoneHelper(): string | null {
+  const candidates = [
+    process.env.AIGUARD_TZ_HELPER,
+    process.resourcesPath ? path.join(process.resourcesPath, 'assets', 'bin', 'tm-autotz') : null,
+    path.join(process.cwd(), 'assets', 'bin', 'tm-autotz'),
+  ];
+  for (const candidate of candidates) {
+    if (candidate && fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
 
 export class DarwinPlatform implements PlatformAdapter {
   readonly kind = 'darwin' as const;
   private async autoTimezoneEnabled(): Promise<boolean> {
+    const helper = timezoneHelper();
+    if (helper) {
+      const result = await safeRun(helper, [], { timeout: 5000 });
+      const value = result.stdout.trim();
+      if (result.code === 0 && (value === 'on' || value === 'off')) return value === 'on';
+    }
     const result = await safeRun('plutil', ['-extract', 'Active', 'raw', '-o', '-', '/Library/Preferences/com.apple.timezone.auto.plist']);
     return parseAutoTimezonePreference(result.stdout);
   }
@@ -175,28 +195,29 @@ export class DarwinPlatform implements PlatformAdapter {
   async removeLock(): Promise<void> { /* macOS 审计模式无防火墙规则。 */ }
   async alignSystem(config: GuardConfig): Promise<void> {
     const timezone = config.expected.timezone;
+    const helper = timezoneHelper();
+    if (!helper) throw new Error('缺少时区修复组件 assets/bin/tm-autotz，请重新安装应用后再试。');
     const command = [
+      `${shellQuote(helper)} off`,
       '/usr/bin/defaults write /Library/Preferences/com.apple.timezone.auto Active -bool false',
-      '/usr/bin/killall timed 2>/dev/null || true',
-      'sleep 1',
-      `/usr/sbin/systemsetup -settimezone '${timezone}'`,
+      `/usr/sbin/systemsetup -settimezone ${shellQuote(timezone)}`,
     ].join('; ').replace(/"/g, '\\"');
     await run('osascript', ['-e', `do shell script "${command}" with administrator privileges`], { timeout: 120000 });
     await run('defaults', ['write', '-g', 'AppleLocale', '-string', config.expected.locale.replace('-', '_')]);
     await run('defaults', ['write', '-g', 'AppleLanguages', '-array', config.expected.locale]);
-    await delay(500);
+    await delay(700);
     const actual = readSystemTimezone();
     if (actual !== timezone) throw new Error(`系统时区设置后仍为 ${actual}，未能对齐为 ${timezone}。请检查“系统设置 > 通用 > 日期与时间 > 时区”。`);
     if (await this.autoTimezoneEnabled()) throw new Error('“根据当前位置自动设置时区”未能关闭，系统可能会再次改回时区。');
   }
   async restoreSystem(backup: SystemBackup): Promise<void> {
-    const lines = [`/usr/sbin/systemsetup -settimezone '${backup.timezone}'`];
-    if (backup.autoTimezone === true) {
-      lines.push('/usr/bin/defaults write /Library/Preferences/com.apple.timezone.auto Active -bool true');
-      lines.push('/usr/bin/killall timed 2>/dev/null || true');
-    } else if (backup.autoTimezone === false) {
-      lines.push('/usr/bin/defaults write /Library/Preferences/com.apple.timezone.auto Active -bool false');
-      lines.push('/usr/bin/killall timed 2>/dev/null || true');
+    const helper = timezoneHelper();
+    const lines = [`/usr/sbin/systemsetup -settimezone ${shellQuote(backup.timezone)}`];
+    if (backup.autoTimezone === true || backup.autoTimezone === false) {
+      const state = backup.autoTimezone ? 'on' : 'off';
+      if (helper) lines.push(`${shellQuote(helper)} ${state}`);
+      lines.push(`/usr/bin/defaults write /Library/Preferences/com.apple.timezone.auto Active -bool ${backup.autoTimezone ? 'true' : 'false'}`);
+      if (!helper) lines.push('/usr/bin/killall timed 2>/dev/null || true');
     }
     const command = lines.join('; ').replace(/"/g, '\\"');
     await run('osascript', ['-e', `do shell script "${command}" with administrator privileges`], { timeout: 120000 });
