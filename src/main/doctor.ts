@@ -25,7 +25,9 @@ export function buildChecks(
     const countryText = `${probe.dns.country} ${probe.dns.geo}`.toLowerCase();
     const expected = `${config.expected.country} ${config.expected.countryName}`.toLowerCase();
     const matches = countryText.includes(config.expected.country.toLowerCase()) || expected.split(' ').some(value => value.length > 3 && countryText.includes(value));
-    add('DNS 出口', matches ? 'PASS' : config.dns.requireCountryMatch ? 'FAIL' : 'WARN', `${probe.dns.ip} · ${probe.dns.geo || probe.dns.country}${matches ? '' : '；与出口国家不一致'}`);
+    add('DNS 出口', matches ? 'PASS' : 'WARN', matches
+      ? `${probe.dns.ip} · ${probe.dns.geo || probe.dns.country}`
+      : `${probe.dns.ip} · ${probe.dns.geo || probe.dns.country}；检测站走直连时仅反映本机 DNS，受保护应用由 HTTP 代理远端解析`);
   } else add('DNS 出口', probe.proxyOk ? 'WARN' : 'FAIL', probe.proxyOk ? 'DNS 泄露检测未返回结果' : '代理不可用，跳过 DNS 检测');
   if (probe.skew != null) add('时钟偏差', Math.abs(probe.skew) > config.clock.maxSkewSeconds ? 'FAIL' : 'PASS', `${probe.skew} 秒（阈值 ${config.clock.maxSkewSeconds} 秒）`);
   else add('时钟偏差', probe.proxyOk ? 'WARN' : 'FAIL', probe.proxyOk ? '无法读取网络时间' : '代理不可用，跳过时钟检测');

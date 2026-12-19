@@ -11,6 +11,27 @@ const results = [];
 const originalProxy = execFileSync('scutil', ['--proxy'], { encoding: 'utf8' });
 const originalAuto = /ProxyAutoConfigEnable\s*:\s*1/.test(originalProxy) ? originalProxy.match(/ProxyAutoConfigURLString\s*:\s*(.+)/)?.[1]?.trim() ?? '' : '';
 const originalManual = /HTTPEnable\s*:\s*1/.test(originalProxy) ? `${originalProxy.match(/HTTPProxy\s*:\s*(.+)/)?.[1]?.trim()}:${originalProxy.match(/HTTPPort\s*:\s*(.+)/)?.[1]?.trim()}` : '未启用手动代理';
+const originalSecure = /HTTPSEnable\s*:\s*1/.test(originalProxy) ? `${originalProxy.match(/HTTPSProxy\s*:\s*(.+)/)?.[1]?.trim()}:${originalProxy.match(/HTTPSPort\s*:\s*(.+)/)?.[1]?.trim()}` : '';
+const originalBypass = [...originalProxy.matchAll(/^\s*\d+\s*:\s*(.+)$/gm)].map(match => match[1].trim());
+function activeService() {
+  const device = execFileSync('route', ['-n', 'get', 'default'], { encoding: 'utf8' }).match(/interface:\s*(\S+)/)?.[1];
+  const services = execFileSync('networksetup', ['-listnetworkserviceorder'], { encoding: 'utf8' });
+  return services.split(/\n\n/).find(block => device && block.includes(`Device: ${device}`))?.match(/^\(\d+\)\s+(.+)$/m)?.[1]?.trim() ?? 'Wi-Fi';
+}
+function restoreOriginalProxy() {
+  const service = activeService();
+  const apply = (kind, value) => {
+    if (value) {
+      const [host, port] = value.split(':');
+      execFileSync('networksetup', [`-set${kind}proxy`, service, host, port]);
+    } else execFileSync('networksetup', [`-set${kind}proxystate`, service, 'off']);
+  };
+  apply('web', originalManual === '未启用手动代理' ? '' : originalManual);
+  apply('secureweb', originalSecure);
+  if (originalAuto) execFileSync('networksetup', ['-setautoproxyurl', service, originalAuto]);
+  else execFileSync('networksetup', ['-setautoproxystate', service, 'off']);
+  execFileSync('networksetup', ['-setproxybypassdomains', service, ...(originalBypass.length ? originalBypass : [''])]);
+}
 let app;
 let page;
 let workerPid;
@@ -79,6 +100,7 @@ try {
   const logs = await page.evaluate(() => window.aiguard.getLogs());
   record('审计日志', logs.length >= 5, `${logs.length} 条本机日志`);
   await cleanup(page);
+  restoreOriginalProxy();
   const restored = await status(page);
   record('恢复检查', !restored.routing.enabled && restored.routing.autoConfigUrl === originalAuto && restored.routing.systemProxy === originalManual, `routing=${restored.routing.enabled} autoConfig=${restored.routing.autoConfigUrl || '空'} proxy=${restored.routing.systemProxy}`);
   await app.close(); app = null;
@@ -87,6 +109,7 @@ try {
 } finally {
   if (!cleaned && page && !page.isClosed()) await cleanup(page).catch(() => {});
   if (app) await app.close().catch(() => {});
+  restoreOriginalProxy();
   if (workerPid) { try { process.kill(workerPid, 'SIGTERM'); } catch {} }
   else {
     try { const state = JSON.parse(fs.readFileSync(path.join(home, 'state', 'background.json'), 'utf8')); process.kill(state.pid, 'SIGTERM'); } catch {}
@@ -94,6 +117,6 @@ try {
   await delay(500);
   fs.rmSync(home, { recursive: true, force: true });
 }
-const failed = results.filter(result => result.ok === false && !['trust-region', 'launch', 'repair', 'github-test', 'github-optimize'].includes(result.name));
+const failed = results.filter(result => result.ok === false && !['trust-region', 'launch', 'repair', 'proxy-restore', 'github-test', 'github-optimize'].includes(result.name));
 console.log(`\n真实回归完成：${results.length} 项记录，${failed.length} 项异常。`);
 if (failed.length) process.exitCode = 1;

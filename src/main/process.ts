@@ -33,9 +33,10 @@ export function run(command: string, args: string[] = [], options: RunOptions = 
 }
 
 export const curlBinary = process.platform === 'win32' ? 'curl.exe' : 'curl';
-export async function curl(url: string, options: { proxy?: string; direct?: boolean; timeout?: number; headersOnly?: boolean; writeOut?: string } = {}): Promise<string> {
+export async function curl(url: string, options: { proxy?: string; direct?: boolean; timeout?: number; headersOnly?: boolean; writeOut?: string; follow?: boolean } = {}): Promise<string> {
   const timeout = options.timeout ?? 9;
   const args = ['-sS', '--max-time', String(timeout), '--connect-timeout', String(Math.min(5, timeout))];
+  if (options.follow) args.push('-L', '--max-redirs', '3');
   if (options.headersOnly) args.push('-I');
   if (options.proxy) args.push('--proxy', options.proxy);
   if (options.direct) args.push('--noproxy', '*');

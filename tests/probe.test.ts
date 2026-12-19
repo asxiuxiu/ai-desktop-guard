@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseIp } from '../src/main/probe';
+import { parseIp, parseTrace } from '../src/main/probe';
 
 describe('出口 IP 响应解析', () => {
   it('兼容 ipwho 的嵌套时区与运营商对象', () => {
@@ -14,5 +14,10 @@ describe('出口 IP 响应解析', () => {
     expect(info?.org).toBe('Example ISP');
     expect(info?.timezone).toBe('');
     expect(parseIp('ipwho', JSON.stringify({ success: false }))).toBeNull();
+  });
+  it('解析 Cloudflare 真实出口并拒绝无效内容', () => {
+    expect(parseTrace('fl=12f882\nip=23.165.184.172\ncolo=LAX\nloc=US\n')).toEqual({ ip: '23.165.184.172', country: 'US' });
+    expect(parseTrace('<html>Access denied</html>')).toBeNull();
+    expect(parseTrace('ip=203.0.113.1\nloc=CN1')).toBeNull();
   });
 });

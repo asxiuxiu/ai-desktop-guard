@@ -73,7 +73,6 @@ export class GuardService {
     const config = this.store.getConfig();
     const [failover, system, lock] = await Promise.all([this.failover.status(config), this.platform.getSystemStatus(config), this.platform.getLockStatus(config.connectionGuard.enabled)]);
     const probe = await probeEnvironment(this.store, config, failover.mode === 'proxy' ? failover.activeUrl : config.proxy.url, refresh ? 0 : 45);
-    if (failover.failOpen) probe.proxyOk = false;
     const state = this.store.getState();
     const [claude, codex, routing, github, connectionGuard] = await Promise.all([
       appStatus('claude', config, this.platform, probe, system, state.trustedIps.claude, state.lastVersions.claude, lock),
