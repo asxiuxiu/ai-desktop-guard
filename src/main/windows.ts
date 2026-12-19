@@ -7,6 +7,7 @@ import { delay } from '../shared/utils';
 
 const envNames = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'];
 const quote = (value: string): string => `'${value.replace(/'/g, "''")}'`;
+const removeAutoConfigUrl = `if($null -ne (Get-Item -Path $p).GetValue('AutoConfigUrl',$null)){Remove-ItemProperty -Path $p -Name AutoConfigUrl -ErrorAction Stop}`;
 
 export class WindowsPlatform implements PlatformAdapter {
   readonly kind = 'win32' as const;
@@ -66,11 +67,11 @@ public interface IApplicationActivationManager { [PreserveSig] int ActivateAppli
   async applyProxy(proxyUrl: string, pacUrl: string | null, bypass: string[]): Promise<void> {
     const url = new URL(proxyUrl);
     const server = `${url.hostname.replace(/^\[|\]$/g, '')}:${url.port}`;
-    const script = `$p='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'; Set-ItemProperty -Path $p -Name ProxyEnable -Value 1 -Type DWord; Set-ItemProperty -Path $p -Name ProxyServer -Value ${quote(server)}; Set-ItemProperty -Path $p -Name ProxyOverride -Value ${quote(bypass.join(';'))}; ${pacUrl ? `Set-ItemProperty -Path $p -Name AutoConfigUrl -Value ${quote(pacUrl)}` : `Remove-ItemProperty -Path $p -Name AutoConfigUrl -ErrorAction SilentlyContinue`}`;
+    const script = `$p='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'; Set-ItemProperty -Path $p -Name ProxyEnable -Value 1 -Type DWord; Set-ItemProperty -Path $p -Name ProxyServer -Value ${quote(server)}; Set-ItemProperty -Path $p -Name ProxyOverride -Value ${quote(bypass.join(';'))}; ${pacUrl ? `Set-ItemProperty -Path $p -Name AutoConfigUrl -Value ${quote(pacUrl)}` : removeAutoConfigUrl}`;
     await powershell(script);
   }
   async restoreProxy(settings: SystemProxySettings): Promise<void> {
-    const script = `$p='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'; Set-ItemProperty -Path $p -Name ProxyEnable -Value ${settings.proxyEnabled ? 1 : 0} -Type DWord; Set-ItemProperty -Path $p -Name ProxyServer -Value ${quote(settings.proxyServer)}; Set-ItemProperty -Path $p -Name ProxyOverride -Value ${quote(settings.bypass.join(';'))}; ${settings.autoConfigUrl ? `Set-ItemProperty -Path $p -Name AutoConfigUrl -Value ${quote(settings.autoConfigUrl)}` : `Remove-ItemProperty -Path $p -Name AutoConfigUrl -ErrorAction SilentlyContinue`}`;
+    const script = `$p='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'; Set-ItemProperty -Path $p -Name ProxyEnable -Value ${settings.proxyEnabled ? 1 : 0} -Type DWord; Set-ItemProperty -Path $p -Name ProxyServer -Value ${quote(settings.proxyServer)}; Set-ItemProperty -Path $p -Name ProxyOverride -Value ${quote(settings.bypass.join(';'))}; ${settings.autoConfigUrl ? `Set-ItemProperty -Path $p -Name AutoConfigUrl -Value ${quote(settings.autoConfigUrl)}` : removeAutoConfigUrl}`;
     await powershell(script);
     for (const [name, value] of Object.entries(settings.env)) await this.setEnv(name, value);
   }

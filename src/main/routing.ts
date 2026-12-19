@@ -5,7 +5,7 @@ import type { GuardConfig, RouteTest, RouteTestResult, RoutingStatus, SystemProx
 import { normalizeDomain, normalizeProxyUrl, unique } from '../shared/utils';
 import type { PlatformAdapter } from './platform';
 import { curl, testTcp } from './process';
-import { appBypassRules, dnsResolverRules, generatePac, loadRules, noProxyRules, routeForHost, systemBypassRules } from './rules';
+import { appBypassRules, generatePac, loadRules, noProxyRules, routeForHost, systemBypassRules } from './rules';
 import type { Store } from './store';
 
 interface RoutingBackup { active: boolean; capturedAt: string; settings: SystemProxySettings }
@@ -99,12 +99,10 @@ export class RoutingService {
   buildLaunchArgs(config = this.store.getConfig()): string[] {
     const rules = loadRules(config);
     const bypass = this.backup()?.active ? appBypassRules(config, rules) : ['localhost', '127.0.0.1', '::1'];
-    const resolverRules = dnsResolverRules(bypass);
     const extraSwitches = config.launch.extraSwitches.filter(item => item !== '--dns-prefetch-disable' && !item.startsWith('--host-resolver-rules='));
     return [
       `--proxy-server=${this.activeProxy(config)}`,
       `--proxy-bypass-list=${unique(bypass).join(';')}`,
-      `--host-resolver-rules=${resolverRules}`,
       '--dns-prefetch-disable',
       ...extraSwitches,
     ];

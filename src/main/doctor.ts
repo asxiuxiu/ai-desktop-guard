@@ -22,7 +22,7 @@ export function buildChecks(
     else add('IP 类型', 'PASS', `hosting=${String(probe.fraud?.hosting)} proxy=${String(probe.fraud?.proxyFlag)}`);
   } else add('出口 IP', 'FAIL', probe.proxyOk ? '无法通过代理读取出口 IP' : '代理不可用，跳过网络检测');
   add('AI DNS 保护', probe.proxyOk ? 'PASS' : 'FAIL', probe.proxyOk
-    ? '启动参数已禁止本机解析和 DNS 预取，目标域名由 HTTP 代理远端解析'
+    ? '已禁用 DNS 预取，代理目标域名由 HTTP 代理远端解析'
     : '代理不可用，无法保证目标域名远端解析');
   if (probe.dns) add('本机 DNS 出口', 'INFO', `${probe.dns.ip} · ${probe.dns.geo || probe.dns.country}；仅作网络信息展示，不参与 AI 应用阻断`);
   else add('本机 DNS 出口', 'INFO', '未读取到本机 DNS 出口');

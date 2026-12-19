@@ -2,7 +2,10 @@ import { describe, expect, it } from 'vitest';
 import vm from 'node:vm';
 import defaultConfig from '../config.json';
 import { normalizeDomain, normalizeProxyUrl, regionKey, regionName } from '../src/shared/utils';
-import { appBypassRules, dnsResolverRules, generatePac, loadRules, noProxyRules, routeForHost } from '../src/main/rules';
+import { appBypassRules, generatePac, loadRules, noProxyRules, routeForHost } from '../src/main/rules';
+import { RoutingService } from '../src/main/routing';
+import type { Store } from '../src/main/store';
+import type { PlatformAdapter } from '../src/main/platform';
 
 const config = structuredClone(defaultConfig);
 const rules = loadRules(config, process.cwd());
@@ -47,13 +50,13 @@ describe('路由规则与 PAC', () => {
     expect(bypass.join(';').length).toBeLessThan(8000);
     expect(noProxyRules(config, rules).join(',').length).toBeLessThan(8000);
   });
-  it('禁止代理目标本机解析并保留直连白名单解析', () => {
-    const bypass = appBypassRules(config, rules);
-    const resolver = dnsResolverRules(bypass);
-    expect(resolver).toContain('MAP * ~NOTFOUND');
-    expect(resolver).toContain('EXCLUDE *.kimi.com');
-    expect(resolver).toContain('EXCLUDE *.cn');
-    expect(resolver.length).toBeLessThan(8000);
+  it('通过 HTTP 代理远端解析并避免全局 DNS 阻断导致应用退出', () => {
+    const store = { readJson: (_name: string, fallback: unknown) => fallback } as unknown as Store;
+    const routing = new RoutingService(store, {} as PlatformAdapter);
+    const args = routing.buildLaunchArgs(config);
+    expect(args).toContain(`--proxy-server=${config.proxy.url}`);
+    expect(args).toContain('--dns-prefetch-disable');
+    expect(args.some(arg => arg.startsWith('--host-resolver-rules='))).toBe(false);
   });
   it('生成的 PAC 可在 JavaScript 引擎中执行', () => {
     const pac = generatePac(rules, 'http://127.0.0.1:15236');
