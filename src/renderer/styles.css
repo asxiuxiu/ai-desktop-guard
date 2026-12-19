@@ -43,7 +43,7 @@ h2 { font-size: 14px; font-weight: 600; }
 .shell { height: 100%; display: grid; grid-template-rows: var(--title) minmax(0, 1fr) 28px; background: var(--frame); }
 .topbar { display: flex; align-items: center; gap: 5px; min-width: 0; padding: 0 10px; color: var(--text-3); font-size: 12px; user-select: none; -webkit-app-region: drag; }
 .shell[data-platform='darwin'] .topbar { padding-left: 82px; }
-.shell[data-platform='win32'] .topbar { width: env(titlebar-area-width, calc(100% - 140px)); }
+.shell[data-platform='win32'] .topbar { width: 100%; padding: 0 148px 0 10px; }
 .brand { display: flex; align-items: center; gap: 8px; color: var(--text-2); font-weight: 600; white-space: nowrap; }
 .brand > svg { color: var(--text); }
 .brand-tag { padding: 0 5px; border: 1px solid var(--border); border-radius: 4px; color: var(--text-3); font-family: var(--font-mono); font-size: 8px; font-weight: 500; letter-spacing: .08em; }
