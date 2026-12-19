@@ -33,17 +33,33 @@ export function run(command: string, args: string[] = [], options: RunOptions = 
 }
 
 export const curlBinary = process.platform === 'win32' ? 'curl.exe' : 'curl';
-export async function curl(url: string, options: { proxy?: string; direct?: boolean; timeout?: number; headersOnly?: boolean; writeOut?: string; follow?: boolean } = {}): Promise<string> {
+export interface CurlOptions { proxy?: string; direct?: boolean; timeout?: number; headersOnly?: boolean; writeOut?: string; follow?: boolean }
+export function curlArguments(url: string, options: CurlOptions = {}, platform = process.platform, tolerateOfflineRevocation = false): string[] {
   const timeout = options.timeout ?? 9;
   const args = ['-sS', '--max-time', String(timeout), '--connect-timeout', String(Math.min(5, timeout))];
+  if (platform === 'win32' && tolerateOfflineRevocation) args.push('--ssl-no-revoke');
   if (options.follow) args.push('-L', '--max-redirs', '3');
   if (options.headersOnly) args.push('-I');
   if (options.proxy) args.push('--proxy', options.proxy);
   if (options.direct) args.push('--noproxy', '*');
   if (options.writeOut) args.push('-o', '-', '-w', options.writeOut);
   args.push(url);
-  const result = await run(curlBinary, args, { timeout: (timeout + 2) * 1000 });
-  return result.stdout;
+  return args;
+}
+export function isWindowsRevocationOffline(error: unknown, platform = process.platform): boolean {
+  return platform === 'win32' && /CRYPT_E_REVOCATION_OFFLINE|0x80092013/i.test(formatError(error));
+}
+export async function curl(url: string, options: CurlOptions = {}): Promise<string> {
+  const timeout = options.timeout ?? 9;
+  const runOptions = { timeout: (timeout + 2) * 1000 };
+  try {
+    const result = await run(curlBinary, curlArguments(url, options), runOptions);
+    return result.stdout;
+  } catch (error) {
+    if (!isWindowsRevocationOffline(error)) throw error;
+    const result = await run(curlBinary, curlArguments(url, options, process.platform, true), runOptions);
+    return result.stdout;
+  }
 }
 
 export function testTcp(host: string, port: number, timeoutMs = 1500): Promise<boolean> {
