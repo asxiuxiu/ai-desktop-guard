@@ -14,15 +14,17 @@
 
 ## 时区与区域
 
-「防护设置 → 备份并对齐系统」先保存原设置，再执行：
+「防护设置 → 备份并对齐系统」先保存原设置（包括自动时区开关），再执行：
 
 ```bash
+defaults write /Library/Preferences/com.apple.timezone.auto Active -bool false
+killall timed
 /usr/sbin/systemsetup -settimezone America/Los_Angeles
 defaults write -g AppleLocale -string en_US
 defaults write -g AppleLanguages -array en-US
 ```
 
-时区修改会通过 `osascript` 请求管理员授权。区域与语言变更可能需要重新登录才能完整生效。点击「恢复原设置」按备份恢复。
+macOS 开启「根据当前位置自动设置时区」时，`timed` 会在约 20 分钟内依据定位把时区改回原值，因此对齐前必须先关闭该开关。修改完成后会重新读取 `/etc/localtime` 与偏好文件，确认时区与自动时区状态确实生效。时区修改会通过 `osascript` 请求管理员授权。区域与语言变更可能需要重新登录才能完整生效。点击「恢复原设置」会恢复时区、区域以及自动时区开关。
 
 ## 网络防护方式
 

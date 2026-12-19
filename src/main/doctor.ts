@@ -41,6 +41,7 @@ export function buildChecks(
   }
   const timezoneMatches = system.timezone === system.expectedTimezone;
   add('系统时区', timezoneMatches ? 'PASS' : config.system.requireTimezoneMatch ? 'FAIL' : 'WARN', timezoneMatches ? system.timezone : `当前 ${system.timezone}，应为 ${system.expectedTimezone}`);
+  if (system.autoTimezone) add('自动时区', 'WARN', '系统“根据当前位置自动设置时区”已开启，定位变化时可能改写时区；一键修复会关闭');
   if (normalizeLocale(system.culture) === normalizeLocale(system.expectedCulture)) add('系统区域', 'PASS', system.culture);
   else if (config.system.warnOnCultureMismatch) add('系统区域', 'WARN', `当前 ${system.culture}，建议 ${system.expectedCulture}；HTTP 语言已由启动参数对齐`);
   if (system.geoId != null) add('系统国家', system.geoId === system.expectedGeoId ? 'PASS' : 'WARN', `GeoId ${system.geoId}，建议 ${system.expectedGeoId}`);

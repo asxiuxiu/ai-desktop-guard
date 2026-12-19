@@ -1,4 +1,4 @@
-import type { AppKey, GuardConfig, LocalAppInfo, LocalProcess, NetworkLockStatus, SystemProxySettings, SystemStatus } from '../shared/types';
+import type { AppKey, GuardConfig, LocalAppInfo, LocalProcess, NetworkLockStatus, SystemBackup, SystemProxySettings, SystemStatus } from '../shared/types';
 import { DarwinPlatform } from './darwin';
 import { WindowsPlatform } from './windows';
 
@@ -17,7 +17,7 @@ export interface PlatformAdapter {
   installLock(config: GuardConfig): Promise<void>;
   removeLock(): Promise<void>;
   alignSystem(config: GuardConfig): Promise<void>;
-  restoreSystem(backup: { timezone: string; culture: string; geoId: number | null }): Promise<void>;
+  restoreSystem(backup: SystemBackup): Promise<void>;
   auditApp(key: AppKey, config: GuardConfig): Promise<string[]>;
 }
 

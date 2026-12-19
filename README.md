@@ -34,7 +34,7 @@ macOS 与 Windows 共用的 AI 环境安全工作台。统一管理 Claude / Cod
 | 系统代理 | 当前用户 Internet Settings 与环境变量 | 当前网络服务 `networksetup` 与 `launchctl` 用户会话环境 |
 | PAC / 转发器 | 仅监听 `127.0.0.1` | 仅监听 `127.0.0.1` |
 | 严格网络锁 | 可选 Windows 防火墙按程序出站规则，需要管理员授权 | 使用断线切断与 `lsof` 非回环连接审计 |
-| 时区与区域 | 时区、Culture、GeoId，提权后修改 | 时区需管理员授权；AppleLocale / AppleLanguages 可能需要重新登录 |
+| 时区与区域 | 时区、Culture、GeoId；对齐时关闭自动时区，提权后修改 | 时区需管理员授权；对齐时关闭自动时区；AppleLocale / AppleLanguages 可能需要重新登录 |
 | 安装包 | NSIS x64 | DMG / ZIP，Intel 与 Apple Silicon |
 
 `--proxy-server` 管理 Chromium 网络栈。拥有独立原生辅助进程的应用组件可能不经过该通道，macOS 可用手动直连审计核对实际连接。

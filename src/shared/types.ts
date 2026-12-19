@@ -72,7 +72,10 @@ export interface GithubStatus {
 }
 export interface SystemStatus {
   timezone: string; culture: string; geoId: number | null; expectedTimezone: string;
-  expectedCulture: string; expectedGeoId: number;
+  expectedCulture: string; expectedGeoId: number; autoTimezone: boolean;
+}
+export interface SystemBackup {
+  timezone: string; culture: string; geoId: number | null; autoTimezone?: boolean; capturedAt?: string;
 }
 export interface NetworkLockStatus { mode: 'firewall' | 'audit'; enabled: boolean; rules: number; detail: string }
 export interface GuardStatus {

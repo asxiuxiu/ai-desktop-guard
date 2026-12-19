@@ -1,6 +1,6 @@
 import path from 'node:path';
 import fs from 'node:fs';
-import type { AppKey, GuardConfig, LocalAppInfo, LocalProcess, NetworkLockStatus, SystemProxySettings, SystemStatus } from '../shared/types';
+import type { AppKey, GuardConfig, LocalAppInfo, LocalProcess, NetworkLockStatus, SystemBackup, SystemProxySettings, SystemStatus } from '../shared/types';
 import type { PlatformAdapter } from './platform';
 import { powershell, run, safeRun } from './process';
 import { delay } from '../shared/utils';
@@ -11,9 +11,9 @@ const quote = (value: string): string => `'${value.replace(/'/g, "''")}'`;
 export class WindowsPlatform implements PlatformAdapter {
   readonly kind = 'win32' as const;
   async getSystemStatus(config: GuardConfig): Promise<SystemStatus> {
-    const result = await powershell(`$tz=(Get-TimeZone).Id; $c=(Get-Culture).Name; $g=(Get-WinHomeLocation).GeoId; Write-Output "$tz|$c|$g"`);
-    const [timezone = '', culture = '', geo = ''] = result.stdout.split('|');
-    return { timezone, culture, geoId: Number(geo) || null, expectedTimezone: config.expected.windowsTimezone, expectedCulture: config.expected.locale, expectedGeoId: config.expected.geoId };
+    const result = await powershell(`$tz=(Get-TimeZone).Id; $c=(Get-Culture).Name; $g=(Get-WinHomeLocation).GeoId; $s=(Get-Service tzautoupdate -ErrorAction SilentlyContinue).StartType; Write-Output "$tz|$c|$g|$s"`);
+    const [timezone = '', culture = '', geo = '', auto = ''] = result.stdout.split('|');
+    return { timezone, culture, geoId: Number(geo) || null, expectedTimezone: config.expected.windowsTimezone, expectedCulture: config.expected.locale, expectedGeoId: config.expected.geoId, autoTimezone: Boolean(auto) && auto !== 'Disabled' };
   }
   async getAppInfo(key: AppKey, config: GuardConfig): Promise<LocalAppInfo> {
     const app = config.apps[key];
@@ -107,10 +107,15 @@ public interface IApplicationActivationManager { [PreserveSig] int ActivateAppli
   }
   async removeLock(): Promise<void> { await this.elevated(`Get-NetFirewallRule -DisplayName 'AI Guard - *' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue`); }
   async alignSystem(config: GuardConfig): Promise<void> {
-    await this.elevated(`Set-TimeZone -Id ${quote(config.expected.windowsTimezone)}; Set-Culture ${quote(config.expected.locale)}; Set-WinHomeLocation -GeoId ${config.expected.geoId}`);
+    await this.elevated(`$svc=Get-Service tzautoupdate -ErrorAction SilentlyContinue; if($svc){Stop-Service tzautoupdate -Force -ErrorAction SilentlyContinue; Set-Service tzautoupdate -StartupType Disabled -ErrorAction SilentlyContinue}; Set-TimeZone -Id ${quote(config.expected.windowsTimezone)}; Set-Culture ${quote(config.expected.locale)}; Set-WinHomeLocation -GeoId ${config.expected.geoId}; if((Get-TimeZone).Id -ne ${quote(config.expected.windowsTimezone)}){throw '系统时区未能对齐'}`);
   }
-  async restoreSystem(backup: { timezone: string; culture: string; geoId: number | null }): Promise<void> {
-    await this.elevated(`Set-TimeZone -Id ${quote(backup.timezone)}; Set-Culture ${quote(backup.culture)}; ${backup.geoId ? `Set-WinHomeLocation -GeoId ${backup.geoId}` : ''}`);
+  async restoreSystem(backup: SystemBackup): Promise<void> {
+    const service = backup.autoTimezone === true
+      ? `if(Get-Service tzautoupdate -ErrorAction SilentlyContinue){Set-Service tzautoupdate -StartupType Automatic; Start-Service tzautoupdate -ErrorAction SilentlyContinue}`
+      : backup.autoTimezone === false
+        ? `if(Get-Service tzautoupdate -ErrorAction SilentlyContinue){Stop-Service tzautoupdate -Force -ErrorAction SilentlyContinue; Set-Service tzautoupdate -StartupType Disabled}`
+        : '';
+    await this.elevated(`Set-TimeZone -Id ${quote(backup.timezone)}; Set-Culture ${quote(backup.culture)}; ${backup.geoId ? `Set-WinHomeLocation -GeoId ${backup.geoId}` : ''}; ${service}`);
   }
   async auditApp(key: AppKey, config: GuardConfig): Promise<string[]> {
     const processes = await this.getProcesses(key, config);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseAutoConfigUrl } from '../src/main/darwin';
+import { parseAutoConfigUrl, parseAutoTimezonePreference, timezoneFromLocaltime } from '../src/main/darwin';
 import { normalizeLocale } from '../src/shared/utils';
 
 describe('macOS 网络设置解析', () => {
@@ -21,5 +21,19 @@ describe('系统区域格式', () => {
   });
   it('保留 Windows 连字符区域格式', () => {
     expect(normalizeLocale('en-US')).toBe('en-US');
+  });
+});
+
+describe('系统时区读取与自动时区识别', () => {
+  it('从 /etc/localtime 真实路径解析时区', () => {
+    expect(timezoneFromLocaltime('/var/db/timezone/tz/2026f.1.0/zoneinfo/America/Los_Angeles')).toBe('America/Los_Angeles');
+    expect(timezoneFromLocaltime('/var/db/timezone/zoneinfo/Asia/Shanghai')).toBe('Asia/Shanghai');
+    expect(timezoneFromLocaltime('/some/other/path')).toBe('');
+  });
+  it('识别 macOS 自动时区偏好值', () => {
+    expect(parseAutoTimezonePreference('1\n')).toBe(true);
+    expect(parseAutoTimezonePreference('true')).toBe(true);
+    expect(parseAutoTimezonePreference('0')).toBe(false);
+    expect(parseAutoTimezonePreference('')).toBe(false);
   });
 });

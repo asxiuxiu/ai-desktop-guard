@@ -1,4 +1,4 @@
-import type { ActionResult, AppKey, GuardConfig, GuardStatus, SystemProxySettings } from '../shared/types';
+import type { ActionResult, AppKey, GuardConfig, GuardStatus, SystemBackup, SystemProxySettings } from '../shared/types';
 import { formatError, regionKey, regionName } from '../shared/utils';
 import type { PlatformAdapter } from './platform';
 import { appStatus } from './doctor';
@@ -59,7 +59,7 @@ export class GuardService {
       connectionGuard: { enabled: config.connectionGuard.enabled, running: config.connectionGuard.enabled, lastHeartbeat: now, monitoredApps: [], kills: 0, lastKillAt: null, detail: config.connectionGuard.enabled ? '后台守护运行中' : '已关闭' },
       github: { gitInstalled: true, proxy: config.proxy.url, httpProxy: '', httpsProxy: '', sshOptimized: false, backupExists: false, lastTest: null },
       ip, fraud: { score: 12, hosting: false, proxyFlag: true, isp: 'Test Network' }, dns: { ip: '192.0.2.10', geo: 'United States', country: 'US' }, skew: 1, direct: { ...ip, ip: '198.51.100.8', country: 'CN', countryName: 'China', region: 'Shanghai', timezone: 'Asia/Shanghai' },
-      system: { timezone: 'Asia/Shanghai', culture: 'zh-CN', geoId: null, expectedTimezone: config.expected[this.platform.kind === 'win32' ? 'windowsTimezone' : 'timezone'], expectedCulture: config.expected.locale, expectedGeoId: config.expected.geoId },
+      system: { timezone: 'Asia/Shanghai', culture: 'zh-CN', geoId: null, expectedTimezone: config.expected[this.platform.kind === 'win32' ? 'windowsTimezone' : 'timezone'], expectedCulture: config.expected.locale, expectedGeoId: config.expected.geoId, autoTimezone: issueMode },
       firewall: { mode: this.platform.kind === 'darwin' ? 'audit' : 'firewall', enabled: false, rules: 0, detail: this.platform.kind === 'darwin' ? '断线切断与直连连接审计已启用' : '未安装（可选，默认无需开启）' },
       apps, health: { fail: issueMode ? 2 : 0, warn: issueMode ? 0 : 2 }, cached: false,
     };
@@ -113,10 +113,16 @@ export class GuardService {
     this.store.log('launch', { app: key, version: info.version, proxy: status.proxy.url, region: regionName(status.ip) });
   }
   private async alignSystem(): Promise<void> {
-    const system = await this.platform.getSystemStatus(this.store.getConfig());
-    if (!this.store.readJson('system-backup.json', null)) this.store.writeJson('system-backup.json', { timezone: system.timezone, culture: system.culture, geoId: system.geoId, capturedAt: new Date().toISOString() });
-    await this.platform.alignSystem(this.store.getConfig());
-    this.store.log('system-align');
+    const config = this.store.getConfig();
+    const system = await this.platform.getSystemStatus(config);
+    const backup = this.store.readJson<SystemBackup | null>('system-backup.json', null);
+    if (!backup) {
+      this.store.writeJson('system-backup.json', { timezone: system.timezone, culture: system.culture, geoId: system.geoId, autoTimezone: system.autoTimezone, capturedAt: new Date().toISOString() });
+    } else if (backup.autoTimezone == null && (system.timezone !== system.expectedTimezone || system.autoTimezone)) {
+      this.store.writeJson('system-backup.json', { ...backup, autoTimezone: system.autoTimezone });
+    }
+    await this.platform.alignSystem(config);
+    this.store.log('system-align', { timezone: config.expected.timezone, autoTimezoneDisabled: true });
   }
   private async repair(key: AppKey, allowSystemAlign: boolean): Promise<ActionResult> {
     const config = this.store.getConfig();
@@ -137,7 +143,7 @@ export class GuardService {
       }
       if (allowSystemAlign) {
         const system = await this.platform.getSystemStatus(config);
-        if (system.timezone !== system.expectedTimezone || system.culture !== system.expectedCulture) {
+        if (system.timezone !== system.expectedTimezone || system.culture !== system.expectedCulture || system.autoTimezone) {
           await this.alignSystem();
           actions.push('系统一致性对齐');
         }
@@ -182,9 +188,9 @@ export class GuardService {
           for (const key of ['claude', 'codex'] as AppKey[]) state.trustedIps[key] = { ip: status.ip.ip, country: status.ip.country, region: status.ip.region, regionKey: regionKey(status.ip), city: status.ip.city, timezone: status.ip.timezone, trustedAt: new Date().toISOString() };
           this.store.saveState(state); this.store.log('trust-region', { region: regionName(status.ip), ip: status.ip.ip }); message = `已记录可信地区：${regionName(status.ip)}`; break;
         }
-        case 'system-align': await this.alignSystem(); message = '系统时区与区域已对齐，部分应用需要重新登录后生效'; break;
+        case 'system-align': await this.alignSystem(); message = '系统时区与区域已对齐，已关闭自动时区以防被系统改回，部分应用需要重新登录后生效'; break;
         case 'system-restore': {
-          const backup = this.store.readJson<{ timezone: string; culture: string; geoId: number | null } | null>('system-backup.json', null);
+          const backup = this.store.readJson<SystemBackup | null>('system-backup.json', null);
           if (!backup) throw new Error('没有找到系统设置备份。');
           await this.platform.restoreSystem(backup); this.store.log('system-restore'); message = '原系统设置已恢复'; break;
         }
