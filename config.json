@@ -91,6 +91,7 @@
                },
     "failover":  {
                      "enabled":  true,
+                     "autoSwitch":  false,
                      "requireRegionMatch":  true,
                      "allowRegionMismatch":  false,
                      "clashAutoSelect":  true,
@@ -112,13 +113,16 @@
                             "loopDelayMs":  400,
                             "processPollMs":  600,
                             "tcpTimeoutMs":  400,
-                            "tcpFailureThreshold":  3,
-                            "probeIntervalMs":  2500,
+                            "probeIntervalMs":  300000,
                             "probeTimeoutMs":  9000,
-                            "probeConnectTimeoutMs":  6000,
-                            "probeUrl":  "https://www.gstatic.com/generate_204",
-                            "probeFailureThreshold":  3,
-                            "triggerFailover":  true,
-                            "failoverCooldownSec":  15
+                            "appProbeUrls":  {
+                                                 "claude":  [
+                                                                "https://claude.ai/cdn-cgi/trace"
+                                                            ],
+                                                 "codex":  [
+                                                               "https://chatgpt.com/cdn-cgi/trace",
+                                                               "https://api.openai.com/v1/models"
+                                                           ]
+                                             }
                         }
 }

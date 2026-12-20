@@ -55,12 +55,12 @@ export class GuardService {
     return {
       generatedAt: now, platform: this.platform.kind, proxy: { url: config.proxy.url, configuredUrl: config.proxy.url, ok: true },
       routing: { enabled, effective: enabled, pacUrl: `http://127.0.0.1:${config.routing.pacPort}/proxy.pac`, pacOk: enabled, proxyUrl: config.proxy.url, proxyOk: true, systemProxy: '127.0.0.1:15236', autoConfigUrl: enabled ? `http://127.0.0.1:${config.routing.pacPort}/proxy.pac` : '', missingRules: 0, bypassCount: 42, domains: direct, proxyDomains: rules.proxy, suffixes: rules.suffixes, customDomains: rules.custom, lastTest: null },
-      failover: { enabled: config.failover.enabled, mode: 'proxy', activeUrl: config.proxy.url, activeTool: 'Veee', failOpen: false, relayUrl: `http://127.0.0.1:${config.failover.localProxyPort}`, relayOk: config.failover.enabled, lastProbeAt: now, reason: '测试模式', candidates: [{ url: config.proxy.url, tool: 'Veee', reachable: true, latencyMs: 86, country: 'US', region: 'California', accepted: true, detail: 'US · California' }] },
+      failover: { enabled: config.failover.enabled, autoSwitch: config.failover.autoSwitch, mode: 'proxy', activeUrl: config.proxy.url, activeTool: 'Veee', failOpen: false, relayUrl: `http://127.0.0.1:${config.failover.localProxyPort}`, relayOk: config.failover.enabled, lastProbeAt: now, reason: '测试模式', candidates: [{ url: config.proxy.url, tool: 'Veee', reachable: true, latencyMs: 86, country: 'US', region: 'California', accepted: true, detail: 'US · California' }] },
       connectionGuard: { enabled: config.connectionGuard.enabled, running: config.connectionGuard.enabled, lastHeartbeat: now, monitoredApps: [], kills: 0, lastKillAt: null, detail: config.connectionGuard.enabled ? '后台守护运行中' : '已关闭' },
       github: { gitInstalled: true, proxy: config.proxy.url, httpProxy: '', httpsProxy: '', sshOptimized: false, backupExists: false, lastTest: null },
       ip, fraud: { score: 12, hosting: false, proxyFlag: true, isp: 'Test Network' }, dns: { ip: '192.0.2.10', geo: 'United States', country: 'US' }, skew: 1, direct: { ...ip, ip: '198.51.100.8', country: 'CN', countryName: 'China', region: 'Shanghai', timezone: 'Asia/Shanghai' },
       system: { timezone: 'Asia/Shanghai', culture: 'zh-CN', geoId: null, expectedTimezone: config.expected[this.platform.kind === 'win32' ? 'windowsTimezone' : 'timezone'], expectedCulture: config.expected.locale, expectedGeoId: config.expected.geoId, autoTimezone: issueMode },
-      firewall: { mode: this.platform.kind === 'darwin' ? 'audit' : 'firewall', enabled: false, rules: 0, detail: this.platform.kind === 'darwin' ? '断线切断与直连连接审计已启用' : '未安装（可选，默认无需开启）' },
+      firewall: { mode: this.platform.kind === 'darwin' ? 'audit' : 'firewall', enabled: false, rules: 0, detail: this.platform.kind === 'darwin' ? '断线状态监测与直连连接审计已启用' : '未安装（可选，默认无需开启）' },
       apps, health: { fail: issueMode ? 2 : 0, warn: issueMode ? 0 : 2 }, cached: false,
     };
   }
@@ -176,7 +176,7 @@ export class GuardService {
           if (!this.store.getConfig().failover.enabled && this.store.readJson<{ active?: boolean }>('github-backup.json', {}).active) await this.github.optimize();
           message = '代理端口已保存并同步到运行配置'; break;
         }
-        case 'proxy-ensure': { const state = await this.failover.ensure('manual'); this.onBackground(); message = state.failOpen ? '没有可信代理，已进入直连兜底' : `已选择 ${state.activeTool} · ${state.activeUrl}`; break; }
+        case 'proxy-ensure': { const state = await this.failover.ensure('manual'); this.onBackground(); message = state.candidates.some(item => item.url === state.activeUrl && item.accepted) ? `已选择 ${state.activeTool} · ${state.activeUrl}` : state.reason; break; }
         case 'proxy-restore': await this.failover.restore(); message = '已恢复代理接管前的设置'; break;
         case 'github-optimize': { const result = await this.github.optimize(); return { ok: result.ok, message: result.detail }; }
         case 'github-test': { const result = await this.github.test(); return { ok: result.ok, message: result.detail }; }
@@ -203,6 +203,7 @@ export class GuardService {
         case 'settings': {
           const config = this.store.getConfig();
           if (typeof payload.failoverEnabled === 'boolean') config.failover.enabled = payload.failoverEnabled;
+          if (typeof payload.failoverAutoSwitch === 'boolean') config.failover.autoSwitch = payload.failoverAutoSwitch;
           if (typeof payload.guardEnabled === 'boolean') config.connectionGuard.enabled = payload.guardEnabled;
           this.store.saveConfig(config);
           if (!config.failover.enabled) await this.platform.setUserProxy(config.proxy.url, noProxyRules(config, loadRules(config)).join(','));
@@ -226,7 +227,7 @@ export class GuardService {
       case 'route-enable': this.store.writeJson('routing-backup.json', { active: true, settings: emptyProxySettings }); return { ok: true, message: '智能分流已启用，原系统设置已备份' };
       case 'route-disable': this.store.writeJson('routing-backup.json', { active: false, settings: emptyProxySettings }); return { ok: true, message: '智能分流已关闭，系统设置已恢复' };
       case 'proxy-save': config.proxy.url = `http://127.0.0.1:${String(payload.proxy).replace(/\D/g, '') || '15236'}`; this.store.saveConfig(config); return { ok: true, message: '代理端口已保存并同步到运行配置' };
-      case 'settings': if (typeof payload.failoverEnabled === 'boolean') config.failover.enabled = payload.failoverEnabled; if (typeof payload.guardEnabled === 'boolean') config.connectionGuard.enabled = payload.guardEnabled; this.store.saveConfig(config); return { ok: true, message: '防护设置已保存' };
+      case 'settings': if (typeof payload.failoverEnabled === 'boolean') config.failover.enabled = payload.failoverEnabled; if (typeof payload.failoverAutoSwitch === 'boolean') config.failover.autoSwitch = payload.failoverAutoSwitch; if (typeof payload.guardEnabled === 'boolean') config.connectionGuard.enabled = payload.guardEnabled; this.store.saveConfig(config); return { ok: true, message: '防护设置已保存' };
       case 'route-test': return { ok: true, message: '3 个目标均按预期路由完成传输' };
       case 'github-optimize': case 'github-test': return { ok: true, message: 'HTTPS 与 SSH 认证均成功' };
       case 'launch': return { ok: true, message: `${payload.app === 'claude' ? 'Claude' : 'Codex'} 已使用当前代理与隐私参数启动` };

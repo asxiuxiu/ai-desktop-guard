@@ -17,7 +17,7 @@ export class FailoverService {
     const url = new URL(this.relay(config));
     const saved = this.store.readJson<Partial<FailoverState>>('proxy-failover.json', {});
     return {
-      enabled: config.failover.enabled, mode: saved.mode ?? 'unknown', activeUrl: saved.activeUrl ?? config.proxy.url,
+      enabled: config.failover.enabled, autoSwitch: config.failover.autoSwitch, mode: saved.mode ?? 'unknown', activeUrl: saved.activeUrl ?? config.proxy.url,
       activeTool: saved.activeTool ?? '当前代理', failOpen: saved.failOpen ?? false, relayUrl: this.relay(config),
       relayOk: await testTcp(url.hostname, Number(url.port), 500), lastProbeAt: saved.lastProbeAt ?? null,
       reason: saved.reason ?? '尚未巡检', candidates: saved.candidates ?? [],
@@ -77,21 +77,28 @@ export class FailoverService {
       return { ...candidate, reachable: true, latencyMs: Date.now() - started, country: ip?.country, region: ip?.region, accepted, detail: ip ? `${ip.country} · ${ip.region || '地区未知'} · ${ip.timezone}` : '无法读取代理出口' };
     }));
     const healthy = results.filter(item => item.accepted);
-    if (!healthy.length && allowRescue && config.failover.clashAutoSelect) {
+    const explicitSelection = ['manual', 'proxy-save'].includes(reason.split(':')[0]);
+    const allowSwitch = config.failover.autoSwitch || explicitSelection;
+    if (!healthy.length && allowSwitch && allowRescue && config.failover.clashAutoSelect) {
       const rescued = await new ClashRescue(this.store).rescue(config, candidates.map(candidate => candidate.url));
       if (rescued) return this.ensure(`${reason}:clash-rescue`, false);
     }
     const sticky = healthy.find(item => item.url === previous.activeUrl);
-    const selected = sticky ?? healthy.sort((a, b) => {
+    const preferred = healthy.sort((a, b) => {
       const aIndex = config.failover.preferTools.findIndex(tool => a.tool.toLowerCase().includes(tool.toLowerCase()));
       const bIndex = config.failover.preferTools.findIndex(tool => b.tool.toLowerCase().includes(tool.toLowerCase()));
       return (aIndex < 0 ? 99 : aIndex) - (bIndex < 0 ? 99 : bIndex) || (a.latencyMs ?? 99999) - (b.latencyMs ?? 99999);
     })[0];
+    const currentUrl = previous.activeUrl || config.proxy.url;
+    const current = results.find(item => item.url === currentUrl);
+    const selected = sticky ?? (allowSwitch ? preferred ?? current : current);
+    const keptCurrent = Boolean(selected && !selected.accepted);
     const changed = selected?.url !== previous.activeUrl || (selected ? previous.mode !== 'proxy' : previous.mode !== 'direct');
     const state: FailoverState = {
-      enabled: true, mode: selected ? 'proxy' : 'direct', activeUrl: selected?.url ?? config.proxy.url,
+      enabled: true, autoSwitch: config.failover.autoSwitch, mode: selected ? 'proxy' : 'direct', activeUrl: selected?.url ?? config.proxy.url,
       activeTool: selected?.tool ?? '无可用代理', failOpen: !selected, relayUrl: this.relay(config), relayOk: true,
-      lastProbeAt: new Date().toISOString(), reason: selected ? `${reason}：已选择可信地区代理` : `${reason}：没有地区匹配的可用代理，进入直连兜底`,
+      lastProbeAt: new Date().toISOString(),
+      reason: keptCurrent ? `${reason}：当前代理不可用，保持现有代理并等待恢复` : selected ? `${reason}：已选择可信地区代理` : `${reason}：没有地区匹配的可用代理，保持当前配置`,
       candidates: results,
     };
     this.store.writeJson('proxy-failover.json', state);

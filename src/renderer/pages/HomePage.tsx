@@ -31,11 +31,11 @@ function AppCard({ app }: { app: AppStatus }) {
 
 export function HomePage() {
   const { status, busy, run, refresh, setPage } = useGuard();
-  const hero = !status.proxy.ok ? status.failover.failOpen ? { title: '已进入直连兜底', text: '可信代理暂时不可用；受保护应用仍由断线守护约束。', status: 'WARN' as const } : { title: '当前代理不可用', text: '先启动代理客户端或执行自动巡检，再检查启动环境。', status: 'FAIL' as const } : status.health.fail ? { title: '环境还有阻断项', text: `发现 ${status.health.fail} 项需要处理的问题，启动前请先核对体检报告。`, status: 'FAIL' as const } : { title: '环境处于受控状态', text: '代理链路、地区策略与本地守护使用同一份实时状态。', status: 'PASS' as const };
+  const hero = !status.proxy.ok ? { title: '当前代理不可用', text: '保持当前代理并等待恢复；受保护应用继续运行，由客户端自动重连。', status: 'WARN' as const } : status.health.fail ? { title: '环境还有阻断项', text: `发现 ${status.health.fail} 项需要处理的问题，启动前请先核对体检报告。`, status: 'FAIL' as const } : { title: '环境处于受控状态', text: '代理链路、地区策略与本地守护使用同一份实时状态。', status: 'PASS' as const };
   const tiles = [
-    { label: 'AI 代理链路', value: status.proxy.ok ? status.failover.activeTool : status.failover.failOpen ? '直连兜底' : '不可用', detail: status.proxy.ok ? status.proxy.url : status.failover.reason, tone: status.proxy.ok ? 'ok' : 'warn' },
+    { label: 'AI 代理链路', value: status.proxy.ok ? status.failover.activeTool : '等待恢复', detail: status.proxy.ok ? status.proxy.url : status.failover.reason, tone: status.proxy.ok ? 'ok' : 'warn' },
     { label: '出口地区', value: status.ip ? `${status.ip.region}, ${status.ip.country}` : '无法读取', detail: status.ip?.ip ?? '检查代理出口后显示', tone: status.ip ? 'ok' : 'warn' },
-    { label: '智能分流', value: status.routing.enabled ? status.routing.effective ? '运行中' : status.failover.failOpen ? '直连兜底' : '待修复' : '未启用', detail: `${status.routing.domains.length.toLocaleString()} 域名 · ${status.routing.suffixes.length} 后缀`, tone: status.routing.effective ? 'ok' : 'neutral' },
+    { label: '智能分流', value: status.routing.enabled ? status.routing.effective ? '运行中' : '待修复' : '未启用', detail: `${status.routing.domains.length.toLocaleString()} 域名 · ${status.routing.suffixes.length} 后缀`, tone: status.routing.effective ? 'ok' : 'neutral' },
     { label: 'DNS 出口', value: status.dns ? '已检测' : '未返回', detail: status.dns ? `${status.dns.ip} · ${status.dns.geo}` : '在环境体检中重新检测', tone: status.dns ? 'ok' : 'warn' },
   ];
   return <div className="page home-page">

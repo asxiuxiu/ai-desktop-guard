@@ -189,9 +189,9 @@ export class DarwinPlatform implements PlatformAdapter {
     }
   }
   async getLockStatus(guardEnabled: boolean): Promise<NetworkLockStatus> {
-    return { mode: 'audit', enabled: guardEnabled, rules: 0, detail: guardEnabled ? '断线切断与直连连接审计已启用' : '可启用断线切断；支持手动审计非回环连接' };
+    return { mode: 'audit', enabled: guardEnabled, rules: 0, detail: guardEnabled ? '断线状态监测与直连连接审计已启用' : '可启用断线状态监测；支持手动审计非回环连接' };
   }
-  async installLock(): Promise<void> { throw new Error('macOS 没有与 Windows 按程序防火墙等价的系统接口，请使用断线切断与直连审计。'); }
+  async installLock(): Promise<void> { throw new Error('macOS 没有与 Windows 按程序防火墙等价的系统接口，请使用断线状态监测与直连审计。'); }
   async removeLock(): Promise<void> { /* macOS 审计模式无防火墙规则。 */ }
   async alignSystem(config: GuardConfig): Promise<void> {
     const timezone = config.expected.timezone;

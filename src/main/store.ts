@@ -44,7 +44,10 @@ export class Store {
         ipPolicy: { ...defaults.ipPolicy, ...saved.ipPolicy }, clock: { ...defaults.clock, ...saved.clock },
         dns: { ...defaults.dns, ...saved.dns }, system: { ...defaults.system, ...saved.system },
         launch: { ...defaults.launch, ...saved.launch }, failover: { ...defaults.failover, ...saved.failover },
-        connectionGuard: { ...defaults.connectionGuard, ...saved.connectionGuard },
+        connectionGuard: {
+          ...defaults.connectionGuard, ...saved.connectionGuard,
+          appProbeUrls: { ...defaults.connectionGuard.appProbeUrls, ...saved.connectionGuard?.appProbeUrls },
+        },
       };
     } catch {
       this.saveConfig(defaults);

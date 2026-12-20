@@ -16,10 +16,16 @@ export async function connectionGuardStatus(store: Store, config: GuardConfig): 
   };
 }
 
+interface AppOutage {
+  since: number;
+  tcpFailures: number;
+  probeFailures: number;
+  reason: 'tcp' | 'probe';
+}
+
 export class ConnectionGuardService {
   private busy = false;
-  private tcpFailures = new Map<AppKey, number>();
-  private probeFailures = new Map<AppKey, number>();
+  private outages = new Map<AppKey, AppOutage>();
   private lastProbe = new Map<AppKey, number>();
   private lastWrite = 0;
   private kills = 0;
@@ -37,31 +43,48 @@ export class ConnectionGuardService {
     try {
       for (const key of ['claude', 'codex'] as AppKey[]) {
         const processes = await this.platform.getProcesses(key, config);
-        if (!processes.length) { this.tcpFailures.set(key, 0); this.probeFailures.set(key, 0); continue; }
+        if (!processes.length) { this.outages.delete(key); this.lastProbe.delete(key); continue; }
         monitoredApps.push(key);
-        const failover = this.store.readJson<{ mode?: string; activeUrl?: string; failOpen?: boolean }>('proxy-failover.json', {});
+        const failover = this.store.readJson<{ mode?: string; activeUrl?: string }>('proxy-failover.json', {});
         const argumentProxy = processes.map(item => item.command.match(/--proxy-server=(?:\"([^\"]+)\"|(\S+))/)?.slice(1).find(Boolean)).find(Boolean);
         const proxy = argumentProxy ?? (failover.mode === 'proxy' ? failover.activeUrl : config.proxy.url);
-        if (!proxy || failover.failOpen) {
-          await this.cut(key, config, '代理进入直连兜底，已阻止受保护应用直连');
-          detail = `${key} 因直连兜底被切断`;
+        if (!proxy) {
+          this.outages.delete(key);
+          detail = `${key} 未配置代理，仅记录状态`;
           continue;
         }
         const url = new URL(proxy);
-        const tcpOk = await testTcp(url.hostname, Number(url.port), config.connectionGuard.tcpTimeoutMs);
-        const tcpCount = tcpOk ? 0 : (this.tcpFailures.get(key) ?? 0) + 1;
-        this.tcpFailures.set(key, tcpCount);
         const now = Date.now();
-        if (tcpOk && now - (this.lastProbe.get(key) ?? 0) >= config.connectionGuard.probeIntervalMs) {
-          this.lastProbe.set(key, now);
-          try {
-            await curl(config.connectionGuard.probeUrl, { proxy, timeout: Math.ceil(config.connectionGuard.probeTimeoutMs / 1000) });
-            this.probeFailures.set(key, 0);
-          } catch { this.probeFailures.set(key, (this.probeFailures.get(key) ?? 0) + 1); }
+        let outage = this.outages.get(key);
+        const tcpOk = await testTcp(url.hostname, Number(url.port), config.connectionGuard.tcpTimeoutMs);
+        if (!tcpOk) {
+          outage = this.recordFailure(key, now, 'tcp');
+          outage.tcpFailures += 1;
+        } else {
+          if (outage) outage.tcpFailures = 0;
+          if (now - (this.lastProbe.get(key) ?? 0) >= Math.max(300000, config.connectionGuard.probeIntervalMs)) {
+            this.lastProbe.set(key, now);
+            let reachable = false;
+            for (const target of config.connectionGuard.appProbeUrls[key]) {
+              try {
+                await curl(target, { proxy, timeout: Math.ceil(config.connectionGuard.probeTimeoutMs / 1000) });
+                reachable = true;
+                break;
+              } catch { /* 尝试该应用的备用服务地址。 */ }
+            }
+            if (reachable) {
+              if (outage) this.store.log('connection-guard-recovered', { app: key, durationMs: now - outage.since });
+              this.outages.delete(key);
+              outage = undefined;
+            } else {
+              outage = this.recordFailure(key, now, 'probe');
+              outage.probeFailures += 1;
+            }
+          }
         }
-        if (tcpCount >= config.connectionGuard.tcpFailureThreshold || (this.probeFailures.get(key) ?? 0) >= config.connectionGuard.probeFailureThreshold) {
-          await this.cut(key, config, tcpCount >= config.connectionGuard.tcpFailureThreshold ? '代理端口连续不可达' : '代理隧道连续探测失败');
-          detail = `${key} 已切断：${tcpCount >= config.connectionGuard.tcpFailureThreshold ? '端口不可达' : '隧道不可用'}`;
+        if (outage) {
+          const elapsed = Math.floor((now - outage.since) / 1000);
+          detail = `${key} 实际服务不可达已持续 ${elapsed} 秒，保留进程等待重连`;
         } else detail = `正在监控 ${monitoredApps.join(' / ')} · ${proxy}`;
       }
     } finally {
@@ -73,10 +96,12 @@ export class ConnectionGuardService {
       }
     }
   }
-  private async cut(key: AppKey, config: GuardConfig, reason: string): Promise<void> {
-    await this.platform.closeApp(key, config);
-    this.kills += 1; this.lastKillAt = new Date().toISOString();
-    this.tcpFailures.set(key, 0); this.probeFailures.set(key, 0);
-    this.store.log('connection-guard-cut', { app: key, reason });
+  private recordFailure(key: AppKey, now: number, reason: AppOutage['reason']): AppOutage {
+    const existing = this.outages.get(key);
+    if (existing) { existing.reason = reason; return existing; }
+    const outage: AppOutage = { since: now, tcpFailures: 0, probeFailures: 0, reason };
+    this.outages.set(key, outage);
+    this.store.log('connection-guard-outage', { app: key, reason: reason === 'tcp' ? '代理端口不可达' : '实际服务地址全部不可达' });
+    return outage;
   }
 }

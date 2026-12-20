@@ -20,15 +20,13 @@ export interface GuardConfig {
   system: { requireTimezoneMatch: boolean; warnOnCultureMismatch: boolean };
   launch: { extraSwitches: string[] };
   failover: {
-    enabled: boolean; requireRegionMatch: boolean; allowRegionMismatch: boolean; clashAutoSelect: boolean;
+    enabled: boolean; autoSwitch: boolean; requireRegionMatch: boolean; allowRegionMismatch: boolean; clashAutoSelect: boolean;
     probeTimeoutSec: number; throttleSeconds: number; watchIntervalMinutes: number;
     preferTools: string[]; clashRegionNodePattern: string; extraCandidates: string[]; localProxyPort: number;
   };
   connectionGuard: {
     enabled: boolean; loopDelayMs: number; processPollMs: number; tcpTimeoutMs: number;
-    tcpFailureThreshold: number; probeIntervalMs: number; probeTimeoutMs: number;
-    probeConnectTimeoutMs: number; probeUrl: string; probeFailureThreshold: number;
-    triggerFailover: boolean; failoverCooldownSec: number;
+    probeIntervalMs: number; probeTimeoutMs: number; appProbeUrls: Record<AppKey, string[]>;
   };
 }
 
@@ -57,7 +55,7 @@ export interface ProxyCandidate {
   country?: string; region?: string; accepted: boolean; detail: string;
 }
 export interface FailoverStatus {
-  enabled: boolean; mode: 'proxy' | 'direct' | 'unknown'; activeUrl: string; activeTool: string;
+  enabled: boolean; autoSwitch: boolean; mode: 'proxy' | 'direct' | 'unknown'; activeUrl: string; activeTool: string;
   failOpen: boolean; relayUrl: string; relayOk: boolean; lastProbeAt: string | null;
   reason: string; candidates: ProxyCandidate[];
 }

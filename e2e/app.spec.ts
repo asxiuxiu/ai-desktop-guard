@@ -52,6 +52,7 @@ test('五个页面、主题切换和分流域名管理可用', async ({}, testIn
   await expect(page.locator('.doctor-card')).toHaveCount(2);
   await page.getByRole('button', { name: '防护设置', exact: true }).click();
   await expect(page.getByRole('switch', { name: '代理自动容错' })).toBeChecked();
+  await expect(page.getByRole('switch', { name: '允许自动切换代理' })).not.toBeChecked();
   await page.getByRole('switch', { name: '代理自动容错' }).click();
   await expect(page.getByRole('switch', { name: '代理自动容错' })).not.toBeChecked();
   await page.getByRole('button', { name: '运行日志', exact: true }).click();

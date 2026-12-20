@@ -55,10 +55,8 @@ export class FailoverRelay {
     let remote: net.Socket | null = null;
     try {
       const upstream = this.upstream();
-      if (upstream) {
-        try { remote = await connectThrough(upstream, targetHost, targetPort); }
-        catch { remote = await connectTcp(targetHost, targetPort); }
-      } else remote = await connectTcp(targetHost, targetPort);
+      if (!upstream) throw new Error('当前没有可用代理');
+      remote = await connectThrough(upstream, targetHost, targetPort);
       client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
       if (head.length) remote.write(head);
       client.pipe(remote); remote.pipe(client);
@@ -72,18 +70,11 @@ export class FailoverRelay {
     this.server = http.createServer((request, response) => {
       if (request.url === '/health') { response.writeHead(200); response.end('ok'); return; }
       const upstream = this.upstream();
-      const send = (useUpstream: Upstream | null, body: Buffer) => {
-        let options: http.RequestOptions;
-        try {
-          if (useUpstream) options = { host: useUpstream.host, port: useUpstream.port, method: request.method, path: request.url, headers: request.headers };
-          else {
-            const target = new URL(request.url ?? '/');
-            options = { hostname: target.hostname, port: target.port || 80, method: request.method, path: `${target.pathname}${target.search}`, headers: request.headers };
-          }
-        } catch { response.writeHead(400); response.end('Invalid proxy URL'); return; }
+      if (!upstream) { response.writeHead(502); response.end('Bad Gateway'); return; }
+      const send = (useUpstream: Upstream, body: Buffer) => {
+        const options: http.RequestOptions = { host: useUpstream.host, port: useUpstream.port, method: request.method, path: request.url, headers: request.headers };
         const outgoing = http.request(options, upstreamResponse => { response.writeHead(upstreamResponse.statusCode ?? 502, upstreamResponse.headers); upstreamResponse.pipe(response); });
         outgoing.on('error', () => {
-          if (useUpstream && !response.headersSent) { send(null, body); return; }
           if (!response.headersSent) { response.writeHead(502); response.end('Bad Gateway'); } else response.destroy();
         });
         outgoing.end(body);

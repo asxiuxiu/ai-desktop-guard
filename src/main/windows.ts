@@ -84,7 +84,7 @@ public interface IApplicationActivationManager { [PreserveSig] int ActivateAppli
   async getLockStatus(guardEnabled: boolean): Promise<NetworkLockStatus> {
     const result = await powershell(`@(Get-NetFirewallRule -DisplayName 'AI Guard - *' -ErrorAction SilentlyContinue).Count`, { allowNonZero: true });
     const rules = Number(result.stdout) || 0;
-    return { mode: 'firewall', enabled: rules > 0, rules, detail: rules ? `${rules} 条按程序出站阻断规则${guardEnabled ? '，断线切断同时运行' : ''}` : '未安装（可选，默认无需开启）' };
+    return { mode: 'firewall', enabled: rules > 0, rules, detail: rules ? `${rules} 条按程序出站阻断规则${guardEnabled ? '，断线状态监测同时运行' : ''}` : '未安装（可选，默认无需开启）' };
   }
   private async elevated(script: string): Promise<void> {
     const encoded = Buffer.from(script, 'utf16le').toString('base64');
