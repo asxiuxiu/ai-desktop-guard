@@ -2,7 +2,26 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { once } from 'node:events';
+import { spawn } from 'node:child_process';
+import { finished } from 'node:stream/promises';
 import type { UpdateAssetInfo, UpdateCheckResult, UpdateDownloadResult, UpdateProgress } from '../shared/types';
+import { normalizeProxyUrl } from '../shared/utils';
+import { curlBinary } from './process';
+
+export type DownloadRoute = 'DIRECT' | 'PROXY';
+interface RouteSpeed { route: DownloadRoute; bytesPerSecond: number }
+interface DownloadPart { index: number; start: number; end: number; file: string }
+
+export function createDownloadParts(size: number, directory: string, count = 8): DownloadPart[] {
+  const chunk = Math.ceil(size / count);
+  return Array.from({ length: count }, (_, index) => {
+    const start = index * chunk;
+    return { index, start, end: Math.min(size - 1, (index + 1) * chunk - 1), file: path.join(directory, `part-${index}`) };
+  }).filter(part => part.start < size);
+}
+export function fastestRoute(speeds: RouteSpeed[]): DownloadRoute {
+  return speeds.reduce((best, item) => item.bytesPerSecond > best.bytesPerSecond ? item : best).route;
+}
 
 interface GithubAsset { name: string; size: number; browser_download_url: string }
 interface GithubRelease { tag_name: string; name: string; body: string; published_at: string; assets: GithubAsset[] }
@@ -51,7 +70,7 @@ async function fetchGithub(url: string, timeout = 20000): Promise<Response> {
 export class UpdateService {
   private latest: UpdateCheckResult | null = null;
   private releaseUrl = 'https://github.com/asxiuxiu/ai-desktop-guard/releases/latest';
-  constructor(private readonly currentVersion: string, private readonly platform: 'darwin' | 'win32', private readonly arch: string, private readonly root: string, private readonly testMode = false, private readonly onProgress: (progress: UpdateProgress) => void = () => {}) {}
+  constructor(private readonly currentVersion: string, private readonly platform: 'darwin' | 'win32', private readonly arch: string, private readonly root: string, private readonly testMode = false, private readonly onProgress: (progress: UpdateProgress) => void = () => {}, private readonly proxyUrl: () => string | null = () => null) {}
   private expectedNames(version: string): string[] {
     const extension = this.platform === 'darwin' ? 'dmg' : 'exe';
     return [`ai-desktop-guard-${version}-${this.platform === 'darwin' ? 'mac' : 'win'}-${this.arch}.${extension}`];
@@ -84,9 +103,111 @@ export class UpdateService {
       const stat = fs.statSync(file);
       if (stat.size !== asset.size) return false;
       const hash = crypto.createHash('sha512');
-      hash.update(fs.readFileSync(file));
+      for await (const chunk of fs.createReadStream(file)) hash.update(chunk as Buffer);
       return hash.digest('base64') === asset.sha512;
     } catch { return false; }
+  }
+  private routeArguments(route: DownloadRoute, proxy: string | null): string[] {
+    return route === 'PROXY' ? ['--proxy', proxy!] : ['--noproxy', '*'];
+  }
+  private async probe(url: string, route: DownloadRoute, proxy: string | null, directory: string): Promise<RouteSpeed | null> {
+    const file = path.join(directory, `probe-${route.toLowerCase()}-${process.pid}`);
+    const started = Date.now();
+    try {
+      const size = 2 * 1024 * 1024;
+      const args = ['-fLsS', '--connect-timeout', '6', '--max-time', '18', '--max-filesize', String(size), '--range', `0-${size - 1}`, ...this.routeArguments(route, proxy), '-o', file, url];
+      const code = await new Promise<number>((resolve, reject) => {
+        const child = spawn(curlBinary, args, { windowsHide: true, stdio: 'ignore' });
+        child.once('error', reject); child.once('exit', value => resolve(value ?? 1));
+      });
+      const bytes = fs.statSync(file).size;
+      if (code !== 0 || bytes === 0) return null;
+      return { route, bytesPerSecond: Math.round(bytes * 1000 / Math.max(1, Date.now() - started)) };
+    } catch { return null; }
+    finally { try { fs.unlinkSync(file); } catch { /* 测速文件可能尚未创建。 */ } }
+  }
+  private async downloadPart(url: string, route: DownloadRoute, proxy: string | null, part: DownloadPart): Promise<void> {
+    const expected = part.end - part.start + 1;
+    let lastError = '';
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const current = fs.existsSync(part.file) ? fs.statSync(part.file).size : 0;
+      if (current === expected) return;
+      if (current > expected) { fs.unlinkSync(part.file); continue; }
+      const start = part.start + current;
+      const args = ['-fLsS', '--connect-timeout', '10', '--max-time', '300', '--range', `${start}-${part.end}`, ...this.routeArguments(route, proxy), url];
+      const output = fs.createWriteStream(part.file, { flags: current ? 'a' : 'w' });
+      const child = spawn(curlBinary, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      let stderr = '';
+      child.stderr.on('data', chunk => { if (stderr.length < 4000) stderr += chunk.toString(); });
+      child.stdout.pipe(output);
+      try {
+        const code = await new Promise<number>((resolve, reject) => {
+          child.once('error', reject); child.once('exit', value => resolve(value ?? 1));
+        });
+        await finished(output);
+        const size = fs.statSync(part.file).size;
+        if (code === 0 && size === expected) return;
+        if (size > expected) throw new Error(`分段 ${part.index + 1} 超过预期大小，服务器可能不支持 Range。`);
+        lastError = stderr.trim() || `curl 退出码 ${code}，分段已下载 ${size}/${expected} 字节`;
+      } catch (error) {
+        output.destroy();
+        lastError = error instanceof Error ? error.message : String(error);
+      }
+    }
+    throw new Error(`安装包分段 ${part.index + 1} 下载失败：${lastError}`);
+  }
+  private reportParts(asset: UpdateAssetInfo, parts: DownloadPart[]): void {
+    const downloaded = parts.reduce((sum, part) => {
+      try { return sum + Math.min(fs.statSync(part.file).size, part.end - part.start + 1); } catch { return sum; }
+    }, 0);
+    this.onProgress({ fileName: asset.name, downloaded, total: asset.size, percent: Math.min(100, Math.round(downloaded / asset.size * 100)) });
+  }
+  private async parallelDownload(asset: UpdateAssetInfo, directory: string, file: string): Promise<void> {
+    const partsDir = `${file}.parts`;
+    fs.mkdirSync(partsDir, { recursive: true });
+    const parts = createDownloadParts(asset.size, partsDir);
+    const proxy = normalizeProxyUrl(this.proxyUrl() ?? '');
+    const routes: DownloadRoute[] = proxy ? ['DIRECT', 'PROXY'] : ['DIRECT'];
+    const speeds = (await Promise.all(routes.map(route => this.probe(asset.downloadUrl, route, proxy, directory)))).filter((item): item is RouteSpeed => item !== null);
+    const selected = speeds.length ? fastestRoute(speeds) : 'DIRECT';
+    const order = [selected, ...routes.filter(route => route !== selected)];
+    let lastError: unknown = null;
+    for (const route of order) {
+      const timer = setInterval(() => this.reportParts(asset, parts), 300);
+      try {
+        const results = await Promise.allSettled(parts.map(part => this.downloadPart(asset.downloadUrl, route, proxy, part)));
+        const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+        if (failed) throw failed.reason;
+        lastError = null;
+        break;
+      } catch (error) { lastError = error; }
+      finally { clearInterval(timer); }
+    }
+    if (lastError) throw lastError;
+    const temp = `${file}.download`;
+    const output = fs.createWriteStream(temp, { flags: 'w' });
+    const hash = crypto.createHash('sha512');
+    try {
+      let downloaded = 0;
+      for (const part of parts) {
+        for await (const chunk of fs.createReadStream(part.file)) {
+          const buffer = Buffer.from(chunk);
+          hash.update(buffer); downloaded += buffer.length;
+          if (!output.write(buffer)) await once(output, 'drain');
+        }
+      }
+      output.end(); await once(output, 'finish');
+      if (downloaded !== asset.size) throw new Error(`安装包大小不一致：期望 ${asset.size} 字节，实际 ${downloaded} 字节。`);
+      if (hash.digest('base64') !== asset.sha512) throw new Error('SHA-512 校验失败，已阻止打开损坏或被替换的安装包。');
+      fs.renameSync(temp, file);
+      fs.rmSync(partsDir, { recursive: true, force: true });
+      this.onProgress({ fileName: asset.name, downloaded: asset.size, total: asset.size, percent: 100 });
+    } catch (error) {
+      output.destroy();
+      try { fs.unlinkSync(temp); } catch { /* 临时文件可能尚未创建。 */ }
+      if (/SHA-512|大小不一致/.test(error instanceof Error ? error.message : String(error))) fs.rmSync(partsDir, { recursive: true, force: true });
+      throw error;
+    }
   }
   async download(assetName: string): Promise<UpdateDownloadResult> {
     if (this.testMode) return { fileName: assetName, path: path.join(this.root, 'updates', assetName), verified: true };
@@ -98,6 +219,10 @@ export class UpdateService {
     const file = path.join(directory, path.basename(asset.name));
     if (await this.validFile(file, asset)) {
       this.onProgress({ fileName: asset.name, downloaded: asset.size, total: asset.size, percent: 100 });
+      return { fileName: asset.name, path: file, verified: true };
+    }
+    if (asset.size >= 8 * 1024 * 1024) {
+      await this.parallelDownload(asset, directory, file);
       return { fileName: asset.name, path: file, verified: true };
     }
     const temp = `${file}.download`;

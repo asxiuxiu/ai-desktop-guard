@@ -38,9 +38,9 @@ async function reconcile(): Promise<void> {
   } else if ((!routing.active || proxyState.mode === 'direct') && pac) {
     await pac.stop(); pac = null; pacPort = 0;
   }
-  if (config.failover.enabled && relayPort !== config.failover.localProxyPort) {
-    await relay?.stop(); relay = new FailoverRelay(store, config.failover.localProxyPort); await relay.start(); relayPort = config.failover.localProxyPort;
-  } else if (!config.failover.enabled && relay) {
+  if ((config.failover.enabled || routing.active) && relayPort !== config.failover.localProxyPort) {
+    await relay?.stop(); relay = new FailoverRelay(store, config.failover.localProxyPort, () => store.readJson<{ active?: boolean }>('routing-backup.json', {}).active === true); await relay.start(); relayPort = config.failover.localProxyPort;
+  } else if (!config.failover.enabled && !routing.active && relay) {
     await relay.stop(); relay = null; relayPort = 0;
   }
   store.writeJson('background.json', { pid: process.pid, at: new Date().toISOString(), pacPort, relayPort });

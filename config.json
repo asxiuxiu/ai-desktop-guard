@@ -14,7 +14,19 @@
               },
     "routing":  {
                     "pacPort":  15238,
+                    "forceProxyDomains":  [
+                                                "openai.com",
+                                                "oaistatic.com",
+                                                "oaiusercontent.com",
+                                                "chatgpt.com",
+                                                "claude.ai",
+                                                "claude.com",
+                                                "claudeusercontent.com",
+                                                "anthropic.com"
+                                            ],
                     "directDomains":  [
+                                          "netease.com",
+                                          "163jiasu.com",
                                           "api.kimi.com",
                                           "www.kimi.com",
                                           "api.moonshot.cn",

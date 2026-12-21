@@ -5,7 +5,7 @@ import path from 'node:path';
 import http from 'node:http';
 import net from 'node:net';
 import { Store } from '../src/main/store';
-import { FailoverRelay } from '../src/main/relay';
+import { FailoverRelay, preferredRoute } from '../src/main/relay';
 
 let root: string;
 let store: Store;
@@ -27,6 +27,25 @@ afterEach(async () => {
 });
 
 describe('固定端口容错转发器', () => {
+  it('优先选择实测吞吐更高的线路，并补测缺失线路', () => {
+    const sample = (bytesPerSecond: number, latencyMs = 10) => ({ bytesPerSecond, latencyMs, samples: 1, updatedAt: new Date().toISOString() });
+    expect(preferredRoute({ DIRECT: sample(100), PROXY: sample(1000) })).toBe('PROXY');
+    expect(preferredRoute({ DIRECT: sample(2000), PROXY: sample(1000) })).toBe('DIRECT');
+    expect(preferredRoute({ DIRECT: sample(100) })).toBe('PROXY');
+    expect(preferredRoute({ PROXY: sample(100) })).toBe('DIRECT');
+    expect(preferredRoute({})).toBeNull();
+  });
+  it('智能分流下本机目标始终直连，即使代理不可用', async () => {
+    let directHits = 0;
+    target = http.createServer((request, response) => { directHits += 1; response.writeHead(200); response.end(`path:${request.url}`); });
+    await new Promise<void>(resolve => target!.listen(17340, '127.0.0.1', resolve));
+    store.writeJson('proxy-failover.json', { mode: 'direct', failOpen: true });
+    relay = new FailoverRelay(store, port, () => true); await relay.start();
+    const response = await fetch(`http://127.0.0.1:${port}/http://127.0.0.1:17340/local`);
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe('path:/local');
+    expect(directHits).toBe(1);
+  });
   it('上游不可用时普通 HTTP 请求返回 502 且不直连目标', async () => {
     let directHits = 0;
     target = http.createServer((request, response) => { directHits += 1; response.writeHead(200); response.end(`path:${request.url}`); });

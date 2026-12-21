@@ -40,7 +40,11 @@ export class Store {
       return {
         ...defaults, ...saved,
         expected: { ...defaults.expected, ...saved.expected }, proxy: { ...defaults.proxy, ...saved.proxy },
-        routing: { ...defaults.routing, ...saved.routing }, apps: { ...defaults.apps, ...saved.apps },
+        routing: {
+          ...defaults.routing, ...saved.routing,
+          directDomains: [...new Set([...defaults.routing.directDomains, ...(saved.routing?.directDomains ?? [])])],
+          forceProxyDomains: [...new Set([...defaults.routing.forceProxyDomains, ...(saved.routing?.forceProxyDomains ?? [])])],
+        }, apps: { ...defaults.apps, ...saved.apps },
         ipPolicy: { ...defaults.ipPolicy, ...saved.ipPolicy }, clock: { ...defaults.clock, ...saved.clock },
         dns: { ...defaults.dns, ...saved.dns }, system: { ...defaults.system, ...saved.system },
         launch: { ...defaults.launch, ...saved.launch }, failover: { ...defaults.failover, ...saved.failover },

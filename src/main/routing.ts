@@ -5,7 +5,7 @@ import type { GuardConfig, RouteTest, RouteTestResult, RoutingStatus, SystemProx
 import { normalizeDomain, normalizeProxyUrl, unique } from '../shared/utils';
 import type { PlatformAdapter } from './platform';
 import { curl, testTcp } from './process';
-import { appBypassRules, generatePac, loadRules, noProxyRules, routeForHost, systemBypassRules } from './rules';
+import { appBypassRules, generatePac, isForcedProxyHost, loadRules, noProxyRules, routeForHost, systemBypassRules } from './rules';
 import type { Store } from './store';
 
 interface RoutingBackup { active: boolean; capturedAt: string; settings: SystemProxySettings }
@@ -35,7 +35,7 @@ export class RoutingService {
       enabled, effective: enabled && pacOk && autoConfigUrl === this.pacUrl(config), pacUrl: this.pacUrl(config), pacOk,
       proxyUrl, proxyOk, systemProxy: settings?.proxyEnabled ? settings.proxyServer || '已启用' : '未启用手动代理', autoConfigUrl,
       missingRules: enabled && autoConfigUrl !== this.pacUrl(config) ? 1 : 0, bypassCount: settings?.bypass.length ?? 0,
-      domains: rules.direct, proxyDomains: rules.proxy, suffixes: rules.suffixes, customDomains: rules.custom,
+      domains: rules.direct, proxyDomains: rules.proxy.filter(domain => routeForHost(domain, rules) === 'PROXY'), suffixes: rules.suffixes, customDomains: rules.custom,
       lastTest: this.store.readJson<RouteTest | null>('route-test.json', null),
     };
   }
@@ -49,7 +49,7 @@ export class RoutingService {
       this.store.writeJson('routing-backup.json', backup);
     }
     const rules = loadRules(config);
-    fs.writeFileSync(path.join(this.store.stateDir, 'aiguard.pac'), generatePac(rules, proxy), 'utf8');
+    fs.writeFileSync(path.join(this.store.stateDir, 'aiguard.pac'), generatePac(rules, proxy, this.relayUrl(config)), 'utf8');
     await this.platform.applyProxy(proxy, this.pacUrl(config), systemBypassRules(config, rules));
     await this.platform.setUserProxy(config.failover.enabled ? this.relayUrl(config) : proxy, noProxyRules(config, rules).join(','));
     this.store.log('route-enable', { proxy, domains: rules.direct.length, suffixes: rules.suffixes.length });
@@ -69,7 +69,7 @@ export class RoutingService {
     const domain = normalizeDomain(input);
     const config = this.store.getConfig();
     const rules = loadRules(config);
-    if (rules.proxy.includes(domain)) throw new Error(`${domain} 在海外代理名单中，不能同时设为直连。`);
+    if (isForcedProxyHost(domain, rules)) throw new Error(`${domain} 属于 AI 强制代理名单，不能设为直连。`);
     if (rules.direct.includes(domain)) throw new Error(`${domain} 已在直连名单中。`);
     config.routing.customDomains = unique([...config.routing.customDomains, domain]).sort();
     this.store.saveConfig(config);
@@ -144,7 +144,7 @@ export class PacServer {
       const failover = this.store.readJson<{ mode: string; activeUrl?: string }>('proxy-failover.json', { mode: 'unknown' });
       const proxy = failover.mode === 'proxy' && failover.activeUrl ? failover.activeUrl : config.proxy.url;
       response.writeHead(200, { 'Content-Type': 'application/x-ns-proxy-autoconfig', 'Cache-Control': 'no-cache' });
-      response.end(generatePac(rules, proxy));
+      response.end(generatePac(rules, proxy, `http://127.0.0.1:${config.failover.localProxyPort}`));
     });
     await new Promise<void>((resolve, reject) => {
       this.server!.once('error', reject);

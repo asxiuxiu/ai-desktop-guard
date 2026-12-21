@@ -87,7 +87,7 @@ app.whenReady().then(() => {
   store = new Store(process.env.AIGUARD_HOME ?? app.getPath('userData'));
   migrateLegacy(store);
   service = new GuardService(store, createPlatform(), testMode);
-  updates = new UpdateService(app.getVersion(), process.platform === 'darwin' ? 'darwin' : 'win32', process.arch, store.root, testMode, progress => mainWindow?.webContents.send('update-progress', progress));
+  updates = new UpdateService(app.getVersion(), process.platform === 'darwin' ? 'darwin' : 'win32', process.arch, store.root, testMode, progress => mainWindow?.webContents.send('update-progress', progress), () => service.routing.activeProxy(store.getConfig()));
   service.onBackground = ensureBackground;
   if (app.isPackaged && !testMode) app.setLoginItemSettings({ openAtLogin: true, openAsHidden: true });
   ensureBackground(); createTray(); createWindow();

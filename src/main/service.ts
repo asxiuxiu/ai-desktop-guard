@@ -7,8 +7,7 @@ import { RoutingService } from './routing';
 import { FailoverService } from './failover';
 import { GithubService } from './github';
 import { connectionGuardStatus } from './guard';
-import { noProxyRules } from './rules';
-import { loadRules } from './rules';
+import { loadRules, noProxyRules, routeForHost } from './rules';
 import type { Store } from './store';
 
 const emptyProxySettings: SystemProxySettings = { proxyEnabled: false, proxyServer: '', autoConfigUrl: '', bypass: [], env: {} };
@@ -54,7 +53,7 @@ export class GuardService {
     const direct = rules.direct;
     return {
       generatedAt: now, platform: this.platform.kind, proxy: { url: config.proxy.url, configuredUrl: config.proxy.url, ok: true },
-      routing: { enabled, effective: enabled, pacUrl: `http://127.0.0.1:${config.routing.pacPort}/proxy.pac`, pacOk: enabled, proxyUrl: config.proxy.url, proxyOk: true, systemProxy: '127.0.0.1:15236', autoConfigUrl: enabled ? `http://127.0.0.1:${config.routing.pacPort}/proxy.pac` : '', missingRules: 0, bypassCount: 42, domains: direct, proxyDomains: rules.proxy, suffixes: rules.suffixes, customDomains: rules.custom, lastTest: null },
+      routing: { enabled, effective: enabled, pacUrl: `http://127.0.0.1:${config.routing.pacPort}/proxy.pac`, pacOk: enabled, proxyUrl: config.proxy.url, proxyOk: true, systemProxy: '127.0.0.1:15236', autoConfigUrl: enabled ? `http://127.0.0.1:${config.routing.pacPort}/proxy.pac` : '', missingRules: 0, bypassCount: 42, domains: direct, proxyDomains: rules.proxy.filter(domain => routeForHost(domain, rules) === 'PROXY'), suffixes: rules.suffixes, customDomains: rules.custom, lastTest: null },
       failover: { enabled: config.failover.enabled, autoSwitch: config.failover.autoSwitch, mode: 'proxy', activeUrl: config.proxy.url, activeTool: 'Veee', failOpen: false, relayUrl: `http://127.0.0.1:${config.failover.localProxyPort}`, relayOk: config.failover.enabled, lastProbeAt: now, reason: '测试模式', candidates: [{ url: config.proxy.url, tool: 'Veee', reachable: true, latencyMs: 86, country: 'US', region: 'California', accepted: true, detail: 'US · California' }] },
       connectionGuard: { enabled: config.connectionGuard.enabled, running: config.connectionGuard.enabled, lastHeartbeat: now, monitoredApps: [], kills: 0, lastKillAt: null, detail: config.connectionGuard.enabled ? '后台守护运行中' : '已关闭' },
       github: { gitInstalled: true, proxy: config.proxy.url, httpProxy: '', httpsProxy: '', sshOptimized: false, backupExists: false, lastTest: null },

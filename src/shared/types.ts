@@ -10,7 +10,7 @@ export interface GuardConfig {
     locale: string; geoId: number;
   };
   proxy: { url: string; socksUrl: string };
-  routing: { pacPort: number; directDomains: string[]; customDomains: string[] };
+  routing: { pacPort: number; forceProxyDomains: string[]; directDomains: string[]; customDomains: string[] };
   apps: Record<AppKey, {
     displayName: string; packageName: string; appId: string; processName: string; exeRelative: string;
   }>;

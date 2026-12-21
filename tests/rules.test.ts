@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import vm from 'node:vm';
 import defaultConfig from '../config.json';
 import { normalizeDomain, normalizeProxyUrl, regionKey, regionName } from '../src/shared/utils';
-import { appBypassRules, generatePac, loadRules, noProxyRules, routeForHost } from '../src/main/rules';
+import { appBypassRules, generatePac, isLocalHost, loadRules, noProxyRules, routeForHost } from '../src/main/rules';
 import { RoutingService } from '../src/main/routing';
 import type { Store } from '../src/main/store';
 import type { PlatformAdapter } from '../src/main/platform';
@@ -33,14 +33,27 @@ describe('域名与代理规范化', () => {
 });
 
 describe('路由规则与 PAC', () => {
-  it('保留完整名单并优先使用海外规则', () => {
+  it('保留完整名单，AI 强制代理优先于自定义直连', () => {
     expect(rules.direct.length).toBeGreaterThan(1500);
     expect(rules.proxy.length).toBeGreaterThan(2000);
     expect(rules.suffixes).toContain('cn');
     expect(routeForHost('api.kimi.com', rules)).toBe('DIRECT');
     expect(routeForHost('claude.ai', rules)).toBe('PROXY');
+    expect(routeForHost('api.openai.com', rules)).toBe('PROXY');
+    expect(routeForHost('claude.app', rules)).toBe('PROXY');
     expect(routeForHost('unknown.example.cn', rules)).toBe('DIRECT');
     expect(routeForHost('example.org', rules)).toBe('PROXY');
+    config.routing.customDomains.push('openai.com');
+    const overridden = loadRules(config, process.cwd());
+    expect(routeForHost('api.openai.com', overridden)).toBe('PROXY');
+    expect(appBypassRules(config, overridden)).not.toContain('*.openai.com');
+    config.routing.customDomains.pop();
+  });
+  it('识别本机、局域网与常见本地域名', () => {
+    for (const host of ['localhost', 'printer.local', 'server.lan', '127.0.0.1', '10.1.2.3', '172.20.1.2', '192.168.1.2', '169.254.1.2', '100.64.1.2', '::1', 'fd00::1', 'fe80::1']) {
+      expect(isLocalHost(host)).toBe(true);
+    }
+    for (const host of ['example.com', '172.32.1.1', '100.128.1.1', '2001:4860::8888']) expect(isLocalHost(host)).toBe(false);
   });
   it('启动与 NO_PROXY 兜底只使用核心规则，避免命令行和环境变量过长', () => {
     const bypass = appBypassRules(config, rules);
@@ -58,13 +71,17 @@ describe('路由规则与 PAC', () => {
     expect(args).toContain('--dns-prefetch-disable');
     expect(args.some(arg => arg.startsWith('--host-resolver-rules='))).toBe(false);
   });
-  it('生成的 PAC 可在 JavaScript 引擎中执行', () => {
-    const pac = generatePac(rules, 'http://127.0.0.1:15236');
+  it('生成的 PAC 可执行，强制代理并支持自适应未知域名', () => {
+    const pac = generatePac(rules, 'http://127.0.0.1:15236', 'http://127.0.0.1:15239');
     const sandbox: Record<string, unknown> = {};
     vm.runInNewContext(pac, sandbox);
     const find = sandbox.FindProxyForURL as (url: string, host: string) => string;
     expect(find('https://www.kimi.com', 'www.kimi.com')).toBe('DIRECT');
     expect(find('https://claude.ai', 'claude.ai')).toBe('PROXY 127.0.0.1:15236');
+    expect(find('https://api.openai.com', 'api.openai.com')).toBe('PROXY 127.0.0.1:15236');
+    expect(find('https://unknown.example', 'unknown.example')).toBe('PROXY 127.0.0.1:15239');
+    expect(find('http://192.168.1.8', '192.168.1.8')).toBe('DIRECT');
+    expect(find('http://printer.local', 'printer.local')).toBe('DIRECT');
     expect(find('https://localhost', 'localhost')).toBe('DIRECT');
   });
 });
