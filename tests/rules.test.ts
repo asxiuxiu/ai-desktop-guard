@@ -55,9 +55,21 @@ describe('路由规则与 PAC', () => {
     }
     for (const host of ['example.com', '172.32.1.1', '100.128.1.1', '2001:4860::8888']) expect(isLocalHost(host)).toBe(false);
   });
+  it('Steam 网页走代理且内容下载优先直连', () => {
+    expect(routeForHost('store.steampowered.com', rules)).toBe('PROXY');
+    expect(routeForHost('steamcommunity.com', rules)).toBe('PROXY');
+    expect(routeForHost('shared.fastly.steamstatic.com', rules)).toBe('PROXY');
+    expect(routeForHost('cache12-lax1.steamcontent.com', rules)).toBe('DIRECT');
+    expect(routeForHost('steampipe.akamaized.net', rules)).toBe('DIRECT');
+    expect(routeForHost('dl.steam.clngaa.com', rules)).toBe('DIRECT');
+    expect(routeForHost('steampowered.com.8686c.com', rules)).toBe('DIRECT');
+  });
   it('启动与 NO_PROXY 兜底只使用核心规则，避免命令行和环境变量过长', () => {
     const bypass = appBypassRules(config, rules);
     expect(bypass).toContain('*.kimi.com');
+    expect(bypass).toContain('*.steamcontent.com');
+    expect(bypass).toContain('steampipe.akamaized.net');
+    expect(noProxyRules(config, rules)).toContain('steamcontent.com');
     expect(bypass).toContain('*.cn');
     expect(bypass).not.toContain('github.com');
     expect(bypass.join(';').length).toBeLessThan(8000);
@@ -79,6 +91,9 @@ describe('路由规则与 PAC', () => {
     expect(find('https://www.kimi.com', 'www.kimi.com')).toBe('DIRECT');
     expect(find('https://claude.ai', 'claude.ai')).toBe('PROXY 127.0.0.1:15236');
     expect(find('https://api.openai.com', 'api.openai.com')).toBe('PROXY 127.0.0.1:15236');
+    expect(find('https://store.steampowered.com', 'store.steampowered.com')).toBe('PROXY 127.0.0.1:15236');
+    expect(find('https://cache12-lax1.steamcontent.com', 'cache12-lax1.steamcontent.com')).toBe('DIRECT');
+    expect(find('https://steampipe.akamaized.net', 'steampipe.akamaized.net')).toBe('DIRECT');
     expect(find('https://unknown.example', 'unknown.example')).toBe('PROXY 127.0.0.1:15239');
     expect(find('http://192.168.1.8', '192.168.1.8')).toBe('DIRECT');
     expect(find('http://printer.local', 'printer.local')).toBe('DIRECT');

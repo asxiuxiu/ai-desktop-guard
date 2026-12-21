@@ -1,0 +1,9 @@
+# Steam 商店、社区、账号接口与网页素材走代理。
+# 游戏下载域名由 steam-direct.txt 单独处理。
+s.team
+steam-chat.com
+steamcommunity.com
+steamgames.com
+steampowered.com
+steamstatic.com
+steamusercontent.com

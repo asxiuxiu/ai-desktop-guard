@@ -1,0 +1,22 @@
+# Steam 游戏内容、客户端更新与国内下载镜像优先直连。
+# 候选来源：https://github.com/v2fly/domain-list-community/blob/master/data/steam
+steamcontent.com
+steamserver.net
+steamchina.com
+wmsjsteam.com
+steampipe.akamaized.net
+steampipe-kr.akamaized.net
+steampipe-partner.akamaized.net
+steamcdn-a.akamaihd.net
+steamcloudsweden.blob.core.windows.net
+steamugcquincy.blob.core.windows.net
+client-update.queniuqe.com
+dl.steam.clngaa.com
+st.dl.bscstorage.net
+st.dl.eccdnx.com
+st.dl.pinyuncloud.com
+steampowered.com.8686c.com
+steamstatic.com.8686c.com
+lv.queniujq.cn
+xz.pphimalayanrt.com
+gstore.val.manlaxy.com

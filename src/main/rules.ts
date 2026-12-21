@@ -4,7 +4,7 @@ import net from 'node:net';
 import type { GuardConfig } from '../shared/types';
 import { unique } from '../shared/utils';
 
-export interface RuleSet { direct: string[]; proxy: string[]; forcedProxy: string[]; suffixes: string[]; custom: string[] }
+export interface RuleSet { direct: string[]; proxy: string[]; forcedProxy: string[]; suffixes: string[]; custom: string[]; priorityDirect: string[] }
 
 function readDomains(file: string): string[] {
   try {
@@ -14,11 +14,12 @@ function readDomains(file: string): string[] {
 }
 
 export function loadRules(config: GuardConfig, resourceDir = process.env.AIGUARD_RESOURCE_DIR ?? process.cwd()): RuleSet {
-  const direct = unique([...config.routing.directDomains, ...readDomains(path.join(resourceDir, 'rules', 'cn-direct.txt')), ...config.routing.customDomains]).sort();
-  const proxy = readDomains(path.join(resourceDir, 'rules', 'proxy.txt')).sort();
+  const priorityDirect = readDomains(path.join(resourceDir, 'rules', 'steam-direct.txt')).sort();
+  const direct = unique([...priorityDirect, ...config.routing.directDomains, ...readDomains(path.join(resourceDir, 'rules', 'cn-direct.txt')), ...config.routing.customDomains]).sort();
+  const proxy = unique([...readDomains(path.join(resourceDir, 'rules', 'proxy.txt')), ...readDomains(path.join(resourceDir, 'rules', 'steam-proxy.txt'))]).sort();
   const forcedProxy = unique([...config.routing.forceProxyDomains, ...proxy.filter(domain => /(?:openai|chatgpt|claude|anthropic|oaistatic|oaiusercontent)/i.test(domain))]).sort();
   const suffixes = readDomains(path.join(resourceDir, 'rules', 'cn-suffixes.txt')).sort();
-  return { direct, proxy, forcedProxy, suffixes, custom: [...config.routing.customDomains].sort() };
+  return { direct, proxy, forcedProxy, suffixes, custom: [...config.routing.customDomains].sort(), priorityDirect };
 }
 
 function domainMatches(host: string, domain: string): boolean { return host === domain || host.endsWith(`.${domain}`); }
@@ -61,7 +62,7 @@ export function generatePac(rules: RuleSet, proxyUrl: string, adaptiveProxyUrl?:
 
 const localBypass = ['localhost', '127.0.0.1', '::1', '<local>', '*.localhost', '*.local', '*.lan', '*.internal', '10.0.0.0/8', '100.64.0.0/10', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16', 'fc00::/7', 'fe80::/10'];
 function bypassDomains(config: GuardConfig, rules: RuleSet): string[] {
-  return unique([...config.routing.directDomains, ...rules.custom]).filter(domain => !rules.forcedProxy.some(forced => domainMatches(domain, forced) || domainMatches(forced, domain)));
+  return unique([...rules.priorityDirect, ...config.routing.directDomains, ...rules.custom]).filter(domain => !rules.forcedProxy.some(forced => domainMatches(domain, forced) || domainMatches(forced, domain)));
 }
 export function appBypassRules(config: GuardConfig, rules: RuleSet): string[] {
   return unique([...localBypass, ...bypassDomains(config, rules).flatMap(domain => [domain, `*.${domain}`]), ...rules.suffixes.map(suffix => `*.${suffix}`)]);
