@@ -1,6 +1,6 @@
 {
   "name": "ai-desktop-guard",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "private": true,
   "description": "AI 环境守卫 · macOS / Windows 跨平台代理与环境安全工作台",
   "author": "asxiuxiu",
