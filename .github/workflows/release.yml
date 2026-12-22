@@ -21,12 +21,12 @@ jobs:
       matrix:
         include:
           - name: macOS Intel
-            os: macos-latest
+            os: macos-13
             platform: mac
             arch: x64
             e2e: false
           - name: macOS Apple Silicon
-            os: macos-latest
+            os: macos-14
             platform: mac
             arch: arm64
           - name: Windows x64
