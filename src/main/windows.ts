@@ -71,15 +71,15 @@ public interface IApplicationActivationManager { [PreserveSig] int ActivateAppli
     await powershell(script);
   }
   async restoreProxy(settings: SystemProxySettings): Promise<void> {
-    const script = `$p='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'; Set-ItemProperty -Path $p -Name ProxyEnable -Value ${settings.proxyEnabled ? 1 : 0} -Type DWord; Set-ItemProperty -Path $p -Name ProxyServer -Value ${quote(settings.proxyServer)}; Set-ItemProperty -Path $p -Name ProxyOverride -Value ${quote(settings.bypass.join(';'))}; ${settings.autoConfigUrl ? `Set-ItemProperty -Path $p -Name AutoConfigUrl -Value ${quote(settings.autoConfigUrl)}` : removeAutoConfigUrl}`;
+    const envScript = this.envScript(envNames.map(name => [name, settings.env[name] ?? null]));
+    const script = `$p='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'; Set-ItemProperty -Path $p -Name ProxyEnable -Value ${settings.proxyEnabled ? 1 : 0} -Type DWord; Set-ItemProperty -Path $p -Name ProxyServer -Value ${quote(settings.proxyServer)}; Set-ItemProperty -Path $p -Name ProxyOverride -Value ${quote(settings.bypass.join(';'))}; ${settings.autoConfigUrl ? `Set-ItemProperty -Path $p -Name AutoConfigUrl -Value ${quote(settings.autoConfigUrl)}` : removeAutoConfigUrl}; ${envScript}`;
     await powershell(script);
-    for (const [name, value] of Object.entries(settings.env)) await this.setEnv(name, value);
   }
-  private async setEnv(name: string, value: string | null): Promise<void> {
-    await powershell(`[Environment]::SetEnvironmentVariable(${quote(name)},${value ? quote(value) : '$null'},'User')`);
+  private envScript(entries: Array<[string, string | null]>): string {
+    return entries.map(([name, value]) => `[Environment]::SetEnvironmentVariable(${quote(name)},${value ? quote(value) : '$null'},'User')`).join('; ');
   }
   async setUserProxy(url: string | null, noProxy = 'localhost,127.0.0.1,::1'): Promise<void> {
-    for (const name of envNames) await this.setEnv(name, name.toLowerCase() === 'no_proxy' && url ? noProxy : url);
+    await powershell(this.envScript(envNames.map(name => [name, name.toLowerCase() === 'no_proxy' && url ? noProxy : url])));
   }
   async getLockStatus(guardEnabled: boolean): Promise<NetworkLockStatus> {
     const result = await powershell(`@(Get-NetFirewallRule -DisplayName 'AI Guard - *' -ErrorAction SilentlyContinue).Count`, { allowNonZero: true });

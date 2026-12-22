@@ -63,6 +63,8 @@ export class GuardService {
       apps, health: { fail: issueMode ? 2 : 0, warn: issueMode ? 0 : 2 }, cached: false,
     };
   }
+  private statusInflight = new Map<number, Promise<GuardStatus>>();
+
   async status(refresh = false): Promise<GuardStatus> {
     if (refresh) this.onBackground();
     if (this.testMode) return this.mockStatus();
@@ -70,9 +72,19 @@ export class GuardService {
       const snapshot = this.snapshot();
       if (snapshot) return snapshot;
     }
+    return this.collectStatus(refresh ? 15 : 45);
+  }
+  private collectStatus(probeMaxAge: number): Promise<GuardStatus> {
+    const existing = this.statusInflight.get(probeMaxAge);
+    if (existing) return existing;
+    const task = this.buildStatus(probeMaxAge).finally(() => { this.statusInflight.delete(probeMaxAge); });
+    this.statusInflight.set(probeMaxAge, task);
+    return task;
+  }
+  private async buildStatus(probeMaxAge: number): Promise<GuardStatus> {
     const config = this.store.getConfig();
     const [failover, system, lock] = await Promise.all([this.failover.status(config), this.platform.getSystemStatus(config), this.platform.getLockStatus(config.connectionGuard.enabled)]);
-    const probe = await probeEnvironment(this.store, config, failover.mode === 'proxy' ? failover.activeUrl : config.proxy.url, refresh ? 0 : 45);
+    const probe = await probeEnvironment(this.store, config, failover.mode === 'proxy' ? failover.activeUrl : config.proxy.url, probeMaxAge);
     const state = this.store.getState();
     const [claude, codex, routing, github, connectionGuard] = await Promise.all([
       appStatus('claude', config, this.platform, probe, system, state.trustedIps.claude, state.lastVersions.claude, lock),
@@ -96,7 +108,7 @@ export class GuardService {
     await this.failover.ensure('launch'); this.onBackground();
     const info = await this.platform.getAppInfo(key, config);
     if (!info.installed) throw new Error(info.error ?? `${info.name} 未安装`);
-    const status = await this.status(true);
+    const status = await this.collectStatus(0);
     const app = status.apps[key];
     if (app.failures) throw new Error(`启动前体检仍有 ${app.failures} 项阻断，请先在环境体检中处理。`);
     if (app.regionChanged && !acceptNewRegion) throw new Error('出口地区已变化，需要确认新地区后再启动。');
@@ -127,7 +139,7 @@ export class GuardService {
     const config = this.store.getConfig();
     const info = await this.platform.getAppInfo(key, config);
     if (!info.installed) return { ok: false, message: `${info.name} 尚未安装，请先使用“获取 ${info.name}”打开官方下载页。` };
-    const before = await this.status(true);
+    const before = await this.collectStatus(0);
     if (!before.apps[key].failures) return { ok: true, message: `${info.name} 当前没有阻断项，可以启动。` };
     const actions: string[] = [];
     try {
@@ -150,7 +162,7 @@ export class GuardService {
     } catch (error) {
       return { ok: false, message: `自动修复未完成：${formatError(error)}。已完成的操作会保留，原系统设置仍可从防护页恢复。` };
     }
-    const after = await this.status(true);
+    const after = await this.collectStatus(0);
     const remaining = after.apps[key].checks.filter(item => item.status === 'FAIL');
     this.store.log('repair', { app: key, actions, remaining: remaining.map(item => item.name) });
     if (!remaining.length) return { ok: true, message: `${info.name} 修复完成：${actions.join('、')}。现在可以启动。` };

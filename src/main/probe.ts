@@ -47,13 +47,14 @@ export function parseTrace(raw: string): { ip: string; country: string } | null 
   return values.ip && /^[A-Z]{2}$/.test(values.loc ?? '') ? { ip: values.ip, country: values.loc } : null;
 }
 
-async function geoByIp(ip: string, timeout: number): Promise<IpInfo | null> {
+async function geoByIp(ip: string, proxy: string | undefined, timeout: number): Promise<IpInfo | null> {
+  const geoTimeout = Math.max(2, Math.min(timeout, 4));
   try {
     return await Promise.any(endpoints.map(async endpoint => {
       const url = new URL(endpoint.url);
       if (endpoint.source === 'ipinfo') url.pathname = `/${encodeURIComponent(ip)}/json`;
       else url.pathname = `${url.pathname.replace(/\/$/, '')}/${encodeURIComponent(ip)}`;
-      const info = parseIp(endpoint.source, await curl(url.toString(), { direct: true, timeout }));
+      const info = parseIp(endpoint.source, await curl(url.toString(), proxy ? { proxy, timeout: geoTimeout } : { direct: true, timeout: geoTimeout }));
       if (!info || info.ip !== ip) throw new Error(`${endpoint.source} 未返回出口 ${ip} 的地区信息`);
       return { ...info, source: `${endpoint.source}/trace` };
     }));
@@ -61,15 +62,17 @@ async function geoByIp(ip: string, timeout: number): Promise<IpInfo | null> {
 }
 
 async function traceIp(proxy: string, timeout: number): Promise<IpInfo | null> {
-  for (const url of traceEndpoints) {
-    try {
-      const trace = parseTrace(await curl(url, { proxy, timeout }));
-      if (!trace) continue;
-      const geo = await geoByIp(trace.ip, timeout);
-      if (geo) return geo;
-    } catch { /* 尝试下一个受保护的 Cloudflare 域名。 */ }
-  }
-  return null;
+  const traceTimeout = Math.max(3, Math.min(timeout, 8));
+  let trace: { ip: string; country: string } | null = null;
+  try {
+    trace = await Promise.any(traceEndpoints.map(async url => {
+      const parsed = parseTrace(await curl(url, { proxy, timeout: traceTimeout }));
+      if (!parsed) throw new Error('无效的 Cloudflare trace 响应');
+      return parsed;
+    }));
+  } catch { return null; }
+  if (!trace) return null;
+  return geoByIp(trace.ip, proxy, timeout);
 }
 
 export async function firstIp(proxy?: string, direct = false, timeout = 8): Promise<IpInfo | null> {
@@ -79,7 +82,7 @@ export async function firstIp(proxy?: string, direct = false, timeout = 8): Prom
   }
   try {
     return await Promise.any(endpoints.map(async endpoint => {
-      const info = parseIp(endpoint.source, await curl(endpoint.url, { proxy, direct, timeout }));
+      const info = parseIp(endpoint.source, await curl(endpoint.url, { proxy, direct, timeout: Math.min(timeout, 6) }));
       if (!info) throw new Error(`${endpoint.source} 未返回有效出口信息`);
       return info;
     }));
@@ -88,8 +91,8 @@ export async function firstIp(proxy?: string, direct = false, timeout = 8): Prom
 
 async function fraudInfo(ip: string, proxy: string): Promise<FraudInfo | null> {
   const [api, scam] = await Promise.allSettled([
-    curl(`http://ip-api.com/json/${encodeURIComponent(ip)}?fields=status,proxy,hosting,isp,org`, { proxy, timeout: 7 }),
-    curl(`https://scamalytics.com/ip/${encodeURIComponent(ip)}`, { proxy, timeout: 8 }),
+    curl(`http://ip-api.com/json/${encodeURIComponent(ip)}?fields=status,proxy,hosting,isp,org`, { proxy, timeout: 5 }),
+    curl(`https://scamalytics.com/ip/${encodeURIComponent(ip)}`, { proxy, timeout: 6 }),
   ]);
   const apiData = api.status === 'fulfilled' ? jsonParse<Record<string, unknown>>(api.value, {}) : {};
   const scamText = scam.status === 'fulfilled' ? scam.value : '';
@@ -100,7 +103,7 @@ async function fraudInfo(ip: string, proxy: string): Promise<FraudInfo | null> {
 
 async function dnsInfo(proxy: string): Promise<DnsInfo | null> {
   try {
-    const data = JSON.parse(await curl('https://edns.ip-api.com/json', { proxy, timeout: 8, follow: true })) as Record<string, unknown>;
+    const data = JSON.parse(await curl('https://edns.ip-api.com/json', { proxy, timeout: 6, follow: true })) as Record<string, unknown>;
     const dns = (data.dns ?? data) as Record<string, unknown>;
     const ip = String(dns.ip ?? ''); const geo = String(dns.geo ?? '');
     return ip ? { ip, geo, country: String(dns.countryCode ?? dns.country ?? '') } : null;
@@ -110,7 +113,7 @@ async function dnsInfo(proxy: string): Promise<DnsInfo | null> {
 async function clockSkew(): Promise<number | null> {
   for (const url of ['https://www.cloudflare.com/', 'https://www.baidu.com/']) {
     try {
-      const headers = await curl(url, { direct: true, headersOnly: true, timeout: 5 });
+      const headers = await curl(url, { direct: true, headersOnly: true, timeout: 4 });
       const date = headers.match(/^Date:\s*(.+)$/im)?.[1];
       if (date) return Math.round((Date.parse(date) - Date.now()) / 1000);
     } catch { /* 尝试下一个时间源。 */ }
@@ -123,12 +126,13 @@ export async function probeEnvironment(store: Store, config: GuardConfig, proxyU
   if (cached?.at && maxAge > 0 && Date.now() - Date.parse(cached.at) < maxAge * 1000 && cached.proxyUrl === proxyUrl) return { ...cached, cached: true };
   const url = new URL(proxyUrl);
   const proxyOk = await testTcp(url.hostname, Number(url.port), 1800);
-  const [ip, direct] = await Promise.all([proxyOk ? firstIp(proxyUrl) : null, firstIp(undefined, true, 6)]);
-  const [fraud, dns, skew] = await Promise.all([
-    proxyOk && ip ? fraudInfo(ip.ip, proxyUrl) : null,
+  const [ip, direct, dns, skew] = await Promise.all([
+    proxyOk ? firstIp(proxyUrl, false, 6) : null,
+    firstIp(undefined, true, 3),
     proxyOk ? dnsInfo(proxyUrl) : null,
     proxyOk ? clockSkew() : null,
   ]);
+  const fraud = proxyOk && ip ? await fraudInfo(ip.ip, proxyUrl) : null;
   const probe: EnvironmentProbe = { proxyOk, proxyUrl, ip, fraud, dns, skew, direct, cached: false };
   store.writeJson('probe-cache.json', { ...probe, at: new Date().toISOString() });
   return probe;

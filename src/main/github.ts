@@ -22,9 +22,12 @@ export class GithubService {
     let ssh = '';
     try { ssh = fs.readFileSync(this.sshPath(), 'utf8'); } catch { /* 首次优化时创建。 */ }
     const backup = this.store.readJson<GithubBackup | null>('github-backup.json', null);
+    const [gitInstalled, httpProxy, httpsProxy] = await Promise.all([
+      safeRun('git', ['--version']).then(result => result.code === 0), this.gitGet('http.proxy'), this.gitGet('https.proxy'),
+    ]);
     return {
-      gitInstalled: (await safeRun('git', ['--version'])).code === 0,
-      proxy: this.activeProxy(), httpProxy: await this.gitGet('http.proxy'), httpsProxy: await this.gitGet('https.proxy'),
+      gitInstalled,
+      proxy: this.activeProxy(), httpProxy, httpsProxy,
       sshOptimized: ssh.includes(begin) && ssh.includes(end), backupExists: Boolean(backup),
       lastTest: this.store.readJson<GithubTest | null>('github-test.json', null),
     };
@@ -78,12 +81,10 @@ export class GithubService {
   }
   async test(): Promise<GithubTest> {
     const config = this.store.getConfig();
-    const startedHttps = Date.now();
-    const https = await safeRun('git', ['ls-remote', 'https://github.com/git/git.git', 'HEAD'], { timeout: 30000 });
-    const httpsMs = Date.now() - startedHttps;
-    const startedSsh = Date.now();
-    const ssh = await safeRun('ssh', ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=12', 'git@github.com'], { timeout: 20000 });
-    const sshMs = Date.now() - startedSsh;
+    const [{ value: https, ms: httpsMs }, { value: ssh, ms: sshMs }] = await Promise.all([
+      (async () => { const started = Date.now(); const value = await safeRun('git', ['ls-remote', 'https://github.com/git/git.git', 'HEAD'], { timeout: 30000 }); return { value, ms: Date.now() - started }; })(),
+      (async () => { const started = Date.now(); const value = await safeRun('ssh', ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=12', 'git@github.com'], { timeout: 20000 }); return { value, ms: Date.now() - started }; })(),
+    ]);
     const output = `${ssh.stdout}\n${ssh.stderr}`;
     const status = await this.status(config);
     const result: GithubTest = {

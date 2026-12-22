@@ -1,5 +1,5 @@
 import type { FailoverStatus, GuardConfig, ProxyCandidate, SystemProxySettings } from '../shared/types';
-import { normalizeProxyUrl, unique } from '../shared/utils';
+import { normalizeProxyUrl } from '../shared/utils';
 import type { PlatformAdapter } from './platform';
 import { safeRun, testTcp } from './process';
 import { firstIp } from './probe';
@@ -50,15 +50,20 @@ export class FailoverService {
       { url: previous.activeUrl ?? '', tool: previous.activeTool ?? '上次可用' },
     ];
     const listeners = await this.listeners();
-    const all = [...base, ...listeners].flatMap(item => {
+    const all = [...base, ...listeners];
+    const byUrl = new Map<string, { url: string; tool: string }>();
+    for (const item of all) {
       const url = normalizeProxyUrl(item.url);
-      return url && Number(new URL(url).port) !== config.failover.localProxyPort && Number(new URL(url).port) !== config.routing.pacPort ? [{ url, tool: item.tool }] : [];
-    });
-    return unique(all.map(item => JSON.stringify(item))).map(value => JSON.parse(value) as { url: string; tool: string });
+      if (!url || byUrl.has(url)) continue;
+      if (Number(new URL(url).port) === config.failover.localProxyPort || Number(new URL(url).port) === config.routing.pacPort) continue;
+      byUrl.set(url, { url, tool: item.tool });
+    }
+    return [...byUrl.values()];
   }
   async ensure(reason = 'manual', allowRescue = true): Promise<FailoverStatus> {
     const config = this.store.getConfig();
     if (!config.failover.enabled) return this.status(config);
+    const probeStartedAt = new Date().toISOString();
     const previous = this.store.readJson<Partial<FailoverState>>('proxy-failover.json', {});
     let backup = this.store.readJson<FailoverBackup | null>('proxy-failover-backup.json', null);
     if (!backup?.active) {
@@ -97,14 +102,26 @@ export class FailoverService {
     const state: FailoverState = {
       enabled: true, autoSwitch: config.failover.autoSwitch, mode: selected ? 'proxy' : 'direct', activeUrl: selected?.url ?? config.proxy.url,
       activeTool: selected?.tool ?? '无可用代理', failOpen: !selected, relayUrl: this.relay(config), relayOk: true,
-      lastProbeAt: new Date().toISOString(),
+      lastProbeAt: probeStartedAt,
       reason: keptCurrent ? `${reason}：当前代理不可用，保持现有代理并等待恢复` : selected ? `${reason}：已选择可信地区代理` : `${reason}：没有地区匹配的可用代理，保持当前配置`,
       candidates: results,
     };
     this.store.writeJson('proxy-failover.json', state);
-    if (changed || reason === 'launch' || reason === 'repair') await this.apply(state, config);
+    if (changed || ((reason === 'launch' || reason === 'repair') && !await this.isApplied(state, config))) await this.apply(state, config);
     this.store.log('proxy-ensure', { mode: state.mode, activeUrl: state.activeUrl, reason, candidates: results.length });
     return { ...state, relayOk: await testTcp('127.0.0.1', config.failover.localProxyPort, 500) };
+  }
+  private async isApplied(state: FailoverState, config: GuardConfig): Promise<boolean> {
+    const settings = await this.platform.getProxySettings().catch(() => null);
+    if (!settings) return false;
+    const relayUrl = this.relay(config);
+    if (settings.env.HTTP_PROXY !== relayUrl || settings.env.HTTPS_PROXY !== relayUrl || settings.env.http_proxy !== relayUrl || settings.env.https_proxy !== relayUrl) return false;
+    if (state.mode === 'direct') return !settings.proxyEnabled;
+    const url = new URL(state.activeUrl);
+    const routing = this.store.readJson<{ active?: boolean }>('routing-backup.json', {});
+    const expectedPac = routing.active ? `http://127.0.0.1:${config.routing.pacPort}/proxy.pac` : '';
+    const expectedServer = `${url.hostname.replace(/^\[|\]$/g, '')}:${url.port}`;
+    return settings.proxyEnabled && settings.proxyServer === expectedServer && settings.autoConfigUrl === expectedPac;
   }
   private async apply(state: FailoverState, config: GuardConfig): Promise<void> {
     const settings = await this.platform.getProxySettings();
