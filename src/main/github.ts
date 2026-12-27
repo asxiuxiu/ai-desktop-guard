@@ -44,6 +44,23 @@ export class GithubService {
     if (!connect) throw new Error('没有找到 Git for Windows 自带的 connect.exe，无法配置 SSH 代理。');
     return `"${connect.replace(/\\/g, '/')}" -H ${address} %h %p`;
   }
+  async syncProxy(proxyUrl: string | null): Promise<void> {
+    const backup = this.store.readJson<GithubBackup | null>('github-backup.json', null);
+    if (!backup?.active) return;
+    const [httpProxy, httpsProxy] = await Promise.all([this.gitGet('http.proxy'), this.gitGet('https.proxy')]);
+    if ((proxyUrl ?? '') !== httpProxy || (proxyUrl ?? '') !== httpsProxy) {
+      await this.gitSet('http.proxy', proxyUrl);
+      await this.gitSet('https.proxy', proxyUrl);
+    }
+    if (proxyUrl) {
+      const address = (() => { const u = new URL(proxyUrl); return `${u.hostname}:${u.port}`; })();
+      try {
+        const current = fs.readFileSync(this.sshPath(), 'utf8');
+        const next = current.replace(new RegExp(`(${begin}[\\s\\S]*?${end})`, 'g'), block => block.replace(/(-H|-x)\s+\S+\s+%h %p/g, `$1 ${address} %h %p`));
+        if (next !== current) fs.writeFileSync(this.sshPath(), next, { mode: 0o600 });
+      } catch { /* SSH 配置未创建时跳过。 */ }
+    }
+  }
   async optimize(): Promise<GithubTest> {
     const config = this.store.getConfig();
     const proxyUrl = this.activeProxy();

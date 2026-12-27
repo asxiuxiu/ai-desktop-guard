@@ -4,7 +4,7 @@ import os from 'node:os';
 import type { AppKey, GuardConfig, LocalAppInfo, LocalProcess, NetworkLockStatus, SystemBackup, SystemProxySettings, SystemStatus } from '../shared/types';
 import type { PlatformAdapter } from './platform';
 import { run, safeRun } from './process';
-import { delay, normalizeLocale, normalizeProxyUrl } from '../shared/utils';
+import { delay, normalizeLocale } from '../shared/utils';
 
 const appNames: Record<AppKey, string[]> = { claude: ['Claude'], codex: ['Codex', 'ChatGPT'] };
 const envNames = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'];
@@ -48,6 +48,7 @@ function shellQuote(value: string): string {
 
 export class DarwinPlatform implements PlatformAdapter {
   readonly kind = 'darwin' as const;
+  private readonly appInfoCache = new Map<AppKey, { at: number; info: LocalAppInfo }>();
   private async autoTimezoneEnabled(): Promise<boolean> {
     const helper = timezoneHelper();
     if (helper) {
@@ -81,13 +82,18 @@ export class DarwinPlatform implements PlatformAdapter {
     return null;
   }
   async getAppInfo(key: AppKey, config: GuardConfig): Promise<LocalAppInfo> {
+    const cached = this.appInfoCache.get(key);
+    if (cached && Date.now() - cached.at < 5 * 60_000) return cached.info;
     const appPath = this.appPath(key);
     const name = config.apps[key].displayName;
     if (!appPath) return { key, name, installed: false, version: '', path: '', executablePath: '', error: `未在 /Applications 或用户 Applications 中找到 ${name}` };
+    this.appInfoCache.delete(key);
     const bundle = await safeRun('defaults', ['read', path.join(appPath, 'Contents', 'Info'), 'CFBundleShortVersionString']);
     const executableName = await safeRun('defaults', ['read', path.join(appPath, 'Contents', 'Info'), 'CFBundleExecutable']);
     const executablePath = path.join(appPath, 'Contents', 'MacOS', executableName.stdout || appNames[key][0]);
-    return { key, name, installed: true, version: bundle.stdout || '未知', path: appPath, executablePath };
+    const info = { key, name, installed: true, version: bundle.stdout || '未知', path: appPath, executablePath };
+    this.appInfoCache.set(key, { at: Date.now(), info });
+    return info;
   }
   async getProcesses(key: AppKey, _config: GuardConfig): Promise<LocalProcess[]> {
     const result = await safeRun('ps', ['-axo', 'pid=,command=']);
@@ -148,35 +154,6 @@ export class DarwinPlatform implements PlatformAdapter {
       service, proxyEnabled: enabled, proxyServer: host && port ? `${host}:${port}` : '',
       autoConfigUrl: parseAutoConfigUrl(auto.stdout), bypass: bypass.stdout.split(/\r?\n/).filter(Boolean), env,
     };
-  }
-  async applyProxy(proxyUrl: string, pacUrl: string | null, bypass: string[]): Promise<void> {
-    const normalized = normalizeProxyUrl(proxyUrl);
-    if (!normalized) throw new Error('只允许本机 HTTP 代理地址。');
-    const url = new URL(normalized);
-    const service = await this.activeService();
-    await run('networksetup', ['-setwebproxy', service, url.hostname.replace(/^\[|\]$/g, ''), url.port]);
-    await run('networksetup', ['-setsecurewebproxy', service, url.hostname.replace(/^\[|\]$/g, ''), url.port]);
-    await run('networksetup', ['-setproxybypassdomains', service, ...bypass.filter(item => item !== '<local>')]);
-    if (pacUrl) await run('networksetup', ['-setautoproxyurl', service, pacUrl]);
-    else await run('networksetup', ['-setautoproxystate', service, 'off']);
-  }
-  async restoreProxy(settings: SystemProxySettings): Promise<void> {
-    const service = settings.service ?? await this.activeService();
-    if (settings.proxyEnabled && settings.proxyServer) {
-      const normalized = normalizeProxyUrl(settings.proxyServer);
-      if (normalized) {
-        const url = new URL(normalized);
-        const host = url.hostname.replace(/^\[|\]$/g, '');
-        await run('networksetup', ['-setwebproxy', service, host, url.port]);
-        await run('networksetup', ['-setsecurewebproxy', service, host, url.port]);
-      }
-    } else {
-      await run('networksetup', ['-setwebproxystate', service, 'off']);
-      await run('networksetup', ['-setsecurewebproxystate', service, 'off']);
-    }
-    if (settings.autoConfigUrl) await run('networksetup', ['-setautoproxyurl', service, settings.autoConfigUrl]);
-    else await run('networksetup', ['-setautoproxystate', service, 'off']);
-    await run('networksetup', ['-setproxybypassdomains', service, ...(settings.bypass.length ? settings.bypass : [''])]);
   }
   async setUserProxy(url: string | null, noProxy = 'localhost,127.0.0.1,::1'): Promise<void> {
     for (const name of envNames) {

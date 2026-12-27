@@ -4,6 +4,7 @@ import os from 'node:os';
 import defaultConfig from '../../config.json';
 import type { GuardConfig, GuardState, LogEntry, Preferences } from '../shared/types';
 import { jsonParse } from './process';
+import { defaultClashProxy, normalizeProxyInput } from './proxy';
 
 export class Store {
   readonly root: string;
@@ -36,23 +37,23 @@ export class Store {
   getConfig(): GuardConfig {
     const defaults = structuredClone(defaultConfig) as GuardConfig;
     try {
-      const saved = jsonParse(fs.readFileSync(this.configPath, 'utf8'), {}) as Partial<GuardConfig>;
-      return {
-        ...defaults, ...saved,
-        expected: { ...defaults.expected, ...saved.expected }, proxy: { ...defaults.proxy, ...saved.proxy },
-        routing: {
-          ...defaults.routing, ...saved.routing,
-          directDomains: [...new Set([...defaults.routing.directDomains, ...(saved.routing?.directDomains ?? [])])],
-          forceProxyDomains: [...new Set([...defaults.routing.forceProxyDomains, ...(saved.routing?.forceProxyDomains ?? [])])],
-        }, apps: { ...defaults.apps, ...saved.apps },
+      const saved = jsonParse(fs.readFileSync(this.configPath, 'utf8'), {}) as Record<string, any>;
+      const merged: GuardConfig = {
+        version: defaults.version,
+        expected: { ...defaults.expected, ...saved.expected },
+        proxy: { ...defaults.proxy, ...saved.proxy },
+        apps: { ...defaults.apps, ...saved.apps },
         ipPolicy: { ...defaults.ipPolicy, ...saved.ipPolicy }, clock: { ...defaults.clock, ...saved.clock },
         dns: { ...defaults.dns, ...saved.dns }, system: { ...defaults.system, ...saved.system },
-        launch: { ...defaults.launch, ...saved.launch }, failover: { ...defaults.failover, ...saved.failover },
+        launch: { ...defaults.launch, ...saved.launch },
         connectionGuard: {
           ...defaults.connectionGuard, ...saved.connectionGuard,
           appProbeUrls: { ...defaults.connectionGuard.appProbeUrls, ...saved.connectionGuard?.appProbeUrls },
         },
       };
+      try { merged.proxy.url = normalizeProxyInput(String(merged.proxy.url || defaultClashProxy)); }
+      catch { merged.proxy.url = defaultClashProxy; }
+      return merged;
     } catch {
       this.saveConfig(defaults);
       return defaults;

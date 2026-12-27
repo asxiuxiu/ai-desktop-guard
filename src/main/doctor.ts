@@ -32,8 +32,9 @@ export function buildChecks(
   let regionChanged = false;
   if (ip) {
     if (trusted) {
-      const oldKey = trusted.regionKey || regionKey(trusted);
-      regionChanged = oldKey !== regionKey(ip) && !(oldKey === trusted.country && trusted.country === ip.country);
+      const sameCountry = trusted.country === ip.country;
+      const sameRegion = !trusted.region || !ip.region || trusted.region === ip.region;
+      regionChanged = !sameCountry || (config.ipPolicy.regionPin && !sameRegion);
       add('地区一致', regionChanged && !acceptNewRegion ? 'WARN' : 'PASS', regionChanged
         ? `上次 ${regionName(trusted)}，本次 ${regionName(ip)}${acceptNewRegion ? '；已确认接受新地区' : '；启动前需确认'}`
         : `${regionName(ip)}${trusted.ip !== ip.ip ? '；IP 已变化，同地区自动允许' : ''}`);
@@ -56,7 +57,7 @@ export async function appStatus(
   key: AppKey, config: GuardConfig, platform: PlatformAdapter, probe: EnvironmentProbe,
   system: SystemStatus, trusted: TrustedRegion | undefined, lastVersion: string | undefined, lock: NetworkLockStatus,
 ): Promise<AppStatus> {
-  const info = await platform.getAppInfo(key, config);
+  const [info, processes] = await Promise.all([platform.getAppInfo(key, config), platform.getProcesses(key, config)]);
   const base: AppStatus = {
     key, name: config.apps[key].displayName, installed: info.installed, version: info.version,
     running: 0, lastVersion, trustedIp: trusted?.ip, trustedRegion: trusted ? regionName(trusted) : '',
@@ -67,7 +68,6 @@ export async function appStatus(
     base.checks = [{ name: '应用安装', status: 'INFO', detail: `${info.error ?? `${info.name} 未安装`}；按需安装即可，不影响其他应用与当前代理保护` }];
     return base;
   }
-  const processes = await platform.getProcesses(key, config);
   base.running = processes.length;
   const result = buildChecks(key, info, base.running, config, probe, system, trusted, lock);
   base.checks = result.checks;

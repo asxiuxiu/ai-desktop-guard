@@ -10,8 +10,6 @@ export interface PlatformAdapter {
   closeApp(key: AppKey, config: GuardConfig): Promise<void>;
   launchApp(key: AppKey, config: GuardConfig, args: string[]): Promise<number | null>;
   getProxySettings(): Promise<SystemProxySettings>;
-  applyProxy(proxyUrl: string, pacUrl: string | null, bypass: string[]): Promise<void>;
-  restoreProxy(settings: SystemProxySettings): Promise<void>;
   setUserProxy(url: string | null, noProxy?: string): Promise<void>;
   getLockStatus(guardEnabled: boolean): Promise<NetworkLockStatus>;
   installLock(config: GuardConfig): Promise<void>;

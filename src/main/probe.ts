@@ -12,7 +12,8 @@ const endpoints = [
   { source: 'ipapi', url: 'http://ip-api.com/json/?fields=status,message,country,countryCode,regionName,city,timezone,isp,org,query' },
   { source: 'ipinfo', url: 'https://ipinfo.io/json' },
 ];
-const traceEndpoints = ['https://chatgpt.com/cdn-cgi/trace', 'https://claude.ai/cdn-cgi/trace', 'https://www.cloudflare.com/cdn-cgi/trace'];
+// Only measure AI domains: generic domains like www.cloudflare.com may be routed to non-AI exits by Clash rules.
+const traceEndpoints = ['https://chatgpt.com/cdn-cgi/trace', 'https://claude.ai/cdn-cgi/trace'];
 
 function text(value: unknown, keys: string[] = []): string {
   if (value && typeof value === 'object') {
@@ -111,14 +112,15 @@ async function dnsInfo(proxy: string): Promise<DnsInfo | null> {
 }
 
 async function clockSkew(): Promise<number | null> {
-  for (const url of ['https://www.cloudflare.com/', 'https://www.baidu.com/']) {
-    try {
+  try {
+    return await Promise.any(['https://www.cloudflare.com/', 'https://www.baidu.com/'].map(async url => {
       const headers = await curl(url, { direct: true, headersOnly: true, timeout: 4 });
       const date = headers.match(/^Date:\s*(.+)$/im)?.[1];
-      if (date) return Math.round((Date.parse(date) - Date.now()) / 1000);
-    } catch { /* 尝试下一个时间源。 */ }
-  }
-  return null;
+      const skew = date ? Math.round((Date.parse(date) - Date.now()) / 1000) : NaN;
+      if (!Number.isFinite(skew)) throw new Error('无有效 Date 响应头');
+      return skew;
+    }));
+  } catch { return null; }
 }
 
 export async function probeEnvironment(store: Store, config: GuardConfig, proxyUrl: string, maxAge = 0): Promise<EnvironmentProbe> {
@@ -126,13 +128,15 @@ export async function probeEnvironment(store: Store, config: GuardConfig, proxyU
   if (cached?.at && maxAge > 0 && Date.now() - Date.parse(cached.at) < maxAge * 1000 && cached.proxyUrl === proxyUrl) return { ...cached, cached: true };
   const url = new URL(proxyUrl);
   const proxyOk = await testTcp(url.hostname, Number(url.port), 1800);
-  const [ip, direct, dns, skew] = await Promise.all([
-    proxyOk ? firstIp(proxyUrl, false, 6) : null,
+  const ipPromise = proxyOk ? firstIp(proxyUrl, false, 6) : Promise.resolve(null);
+  const fraudPromise = proxyOk ? ipPromise.then(ip => ip ? fraudInfo(ip.ip, proxyUrl) : null) : Promise.resolve(null);
+  const [ip, direct, dns, skew, fraud] = await Promise.all([
+    ipPromise,
     firstIp(undefined, true, 3),
     proxyOk ? dnsInfo(proxyUrl) : null,
     proxyOk ? clockSkew() : null,
+    fraudPromise,
   ]);
-  const fraud = proxyOk && ip ? await fraudInfo(ip.ip, proxyUrl) : null;
   const probe: EnvironmentProbe = { proxyOk, proxyUrl, ip, fraud, dns, skew, direct, cached: false };
   store.writeJson('probe-cache.json', { ...probe, at: new Date().toISOString() });
   return probe;

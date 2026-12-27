@@ -1,6 +1,7 @@
 import type { AppKey, GuardConfig, GuardDaemonStatus } from '../shared/types';
 import type { PlatformAdapter } from './platform';
 import { curl, testTcp } from './process';
+import { proxyUrl } from './proxy';
 import type { Store } from './store';
 
 interface GuardStateFile { lastHeartbeat: string | null; monitoredApps: AppKey[]; kills: number; lastKillAt: string | null; detail: string }
@@ -25,6 +26,7 @@ interface AppOutage {
 
 export class ConnectionGuardService {
   private busy = false;
+  private lastTickAt = 0;
   private outages = new Map<AppKey, AppOutage>();
   private lastProbe = new Map<AppKey, number>();
   private lastWrite = 0;
@@ -36,8 +38,10 @@ export class ConnectionGuardService {
   }
   async tick(): Promise<void> {
     const config = this.store.getConfig();
-    if (!config.connectionGuard.enabled || this.busy) return;
+    const nowMs = Date.now();
+    if (!config.connectionGuard.enabled || this.busy || nowMs - this.lastTickAt < Math.max(5000, config.connectionGuard.processPollMs || 0)) return;
     this.busy = true;
+    this.lastTickAt = nowMs;
     const monitoredApps: AppKey[] = [];
     let detail = '未发现受保护应用进程';
     try {
@@ -45,9 +49,8 @@ export class ConnectionGuardService {
         const processes = await this.platform.getProcesses(key, config);
         if (!processes.length) { this.outages.delete(key); this.lastProbe.delete(key); continue; }
         monitoredApps.push(key);
-        const failover = this.store.readJson<{ mode?: string; activeUrl?: string }>('proxy-failover.json', {});
         const argumentProxy = processes.map(item => item.command.match(/--proxy-server=(?:\"([^\"]+)\"|(\S+))/)?.slice(1).find(Boolean)).find(Boolean);
-        const proxy = argumentProxy ?? (failover.mode === 'proxy' ? failover.activeUrl : config.proxy.url);
+        const proxy = argumentProxy ?? proxyUrl(config);
         if (!proxy) {
           this.outages.delete(key);
           detail = `${key} 未配置代理，仅记录状态`;
@@ -56,7 +59,7 @@ export class ConnectionGuardService {
         const url = new URL(proxy);
         const now = Date.now();
         let outage = this.outages.get(key);
-        const tcpOk = await testTcp(url.hostname, Number(url.port), config.connectionGuard.tcpTimeoutMs);
+        const tcpOk = await testTcp(url.hostname, Number(url.port), Math.max(1500, config.connectionGuard.tcpTimeoutMs));
         if (!tcpOk) {
           outage = this.recordFailure(key, now, 'tcp');
           outage.tcpFailures += 1;

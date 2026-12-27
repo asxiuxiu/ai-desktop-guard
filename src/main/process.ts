@@ -75,7 +75,7 @@ export function testTcp(host: string, port: number, timeoutMs = 1500): Promise<b
 
 export function powershell(script: string, options: RunOptions = {}): Promise<RunResult> {
   const encoded = Buffer.from(`$ProgressPreference='SilentlyContinue';${script}`, 'utf16le').toString('base64');
-  return run('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], options);
+  return run('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], { timeout: 30000, ...options });
 }
 
 export async function safeRun(command: string, args: string[] = [], options: RunOptions = {}): Promise<RunResult> {

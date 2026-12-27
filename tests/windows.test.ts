@@ -1,52 +1,51 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { SystemProxySettings } from '../src/shared/types';
 
 const powershellMock = vi.hoisted(() => vi.fn());
+const safeRunMock = vi.hoisted(() => vi.fn().mockResolvedValue({ code: 0, stdout: '', stderr: '' }));
 vi.mock('../src/main/process', async importOriginal => ({
   ...await importOriginal<typeof import('../src/main/process')>(),
   powershell: powershellMock,
+  safeRun: safeRunMock,
 }));
 
 import { WindowsPlatform } from '../src/main/windows';
-
-const settings: SystemProxySettings = {
-  proxyEnabled: true, proxyServer: '127.0.0.1:15236', autoConfigUrl: '', bypass: [], env: {},
-};
 
 beforeEach(() => {
   powershellMock.mockReset();
   powershellMock.mockResolvedValue({ code: 0, stdout: '', stderr: '' });
 });
 
-describe('Windows 代理注册表设置', () => {
-  it('仅在 PAC 值存在时删除，避免静默错误仍返回失败退出码', async () => {
-    await new WindowsPlatform().applyProxy('http://127.0.0.1:15236', null, []);
-    const script = powershellMock.mock.calls[0][0] as string;
-    expect(script).toContain(`if($null -ne (Get-Item -Path $p).GetValue('AutoConfigUrl',$null)){Remove-ItemProperty`);
-    expect(script).not.toContain('Remove-ItemProperty -Path $p -Name AutoConfigUrl -ErrorAction SilentlyContinue');
-  });
-
-  it('恢复代理设置时使用同样的安全删除逻辑', async () => {
-    await new WindowsPlatform().restoreProxy(settings);
+describe('Windows 用户环境代理设置', () => {
+  it('写入用户代理环境变量合并为一次 PowerShell 调用且仅变化时单次广播', async () => {
+    await new WindowsPlatform().setUserProxy('http://127.0.0.1:7897', 'localhost,127.0.0.1');
     expect(powershellMock).toHaveBeenCalledTimes(1);
     const script = powershellMock.mock.calls[0][0] as string;
-    expect(script).toContain(`GetValue('AutoConfigUrl',$null)`);
-    expect(script).toContain('Remove-ItemProperty -Path $p -Name AutoConfigUrl -ErrorAction Stop');
+    expect(script).toContain(`$ep='HKCU:\\Environment'`);
+    expect(script).toContain(`-Name 'HTTP_PROXY' -Value 'http://127.0.0.1:7897'`);
+    expect(script).toContain(`-Name 'NO_PROXY' -Value 'localhost,127.0.0.1'`);
+    expect(script).not.toContain(`,'User')`);
+    expect(script).toContain('SendMessageTimeout');
   });
 
-  it('写入用户代理环境变量合并为一次 PowerShell 调用', async () => {
-    await new WindowsPlatform().setUserProxy('http://127.0.0.1:15239', 'localhost,127.0.0.1');
-    expect(powershellMock).toHaveBeenCalledTimes(1);
+  it('写入环境变量时不修改 Internet Settings 系统代理或 PAC', async () => {
+    await new WindowsPlatform().setUserProxy('http://127.0.0.1:7897');
     const script = powershellMock.mock.calls[0][0] as string;
-    expect(script).toContain(`'HTTP_PROXY','http://127.0.0.1:15239','User'`);
-    expect(script).toContain(`'NO_PROXY','localhost,127.0.0.1','User'`);
+    expect(script).not.toContain('Internet Settings');
+    expect(script).not.toContain('AutoConfigUrl');
+    expect(script).not.toContain('ProxyServer');
   });
 
-  it('恢复备份时在同一脚本中恢复环境变量并清空缺失项', async () => {
-    await new WindowsPlatform().restoreProxy({ ...settings, env: { HTTP_PROXY: 'http://127.0.0.1:7890' } });
-    expect(powershellMock).toHaveBeenCalledTimes(1);
-    const script = powershellMock.mock.calls[0][0] as string;
-    expect(script).toContain(`'HTTP_PROXY','http://127.0.0.1:7890','User'`);
-    expect(script).toContain(`'HTTPS_PROXY',$null,'User'`);
+  it('进程枚举只统计主进程，排除 --type= 子进程', async () => {
+    powershellMock.mockResolvedValueOnce({
+      code: 0, stderr: '',
+      stdout: [
+        '100|"C:\\Program Files\\WindowsApps\\OpenAI.Codex_x\\app\\ChatGPT.exe" --proxy-server=http://127.0.0.1:7897',
+        '101|"C:\\Program Files\\WindowsApps\\OpenAI.Codex_x\\app\\ChatGPT.exe" --type=gpu-process',
+        '102|"C:\\Program Files\\WindowsApps\\OpenAI.Codex_x\\app\\ChatGPT.exe" --type=renderer',
+      ].join('\r\n'),
+    });
+    const config = new (await import('../src/main/store')).Store().getConfig();
+    const processes = await new WindowsPlatform().getProcesses('codex', config);
+    expect(processes.map(item => item.pid)).toEqual([100]);
   });
 });

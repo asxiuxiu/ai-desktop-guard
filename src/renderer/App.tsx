@@ -4,7 +4,6 @@ import { BrandMark, Icon, type IconName } from './components/Icon';
 import { UpdateDialog } from './components/UpdateDialog';
 import { ConfirmDialog, type ConfirmOptions } from './components/Common';
 import { HomePage } from './pages/HomePage';
-import { NetworkPage } from './pages/NetworkPage';
 import { DoctorPage } from './pages/DoctorPage';
 import { ShieldPage } from './pages/ShieldPage';
 import { LogsPage } from './pages/LogsPage';
@@ -22,7 +21,7 @@ export function useGuard(): GuardContextValue {
   return value;
 }
 const nav: Array<{ key: PageKey; label: string; icon: IconName }> = [
-  { key: 'home', label: '启动台', icon: 'home' }, { key: 'network', label: '智能分流', icon: 'network' },
+  { key: 'home', label: '启动台', icon: 'home' },
   { key: 'doctor', label: '环境体检', icon: 'doctor' }, { key: 'logs', label: '运行日志', icon: 'logs' },
 ];
 
@@ -96,7 +95,7 @@ export default function App() {
     const keydown = (event: KeyboardEvent) => {
       if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
       const index = Number(event.key) - 1;
-      const targets: PageKey[] = ['home', 'network', 'doctor', 'logs', 'shield'];
+      const targets: PageKey[] = ['home', 'doctor', 'logs', 'shield'];
       if (index >= 0 && index < targets.length) { event.preventDefault(); setPage(targets[index]); }
     };
     window.addEventListener('keydown', keydown);
@@ -108,7 +107,7 @@ export default function App() {
     <header className="topbar">
       <div className="brand"><BrandMark size={21} /><span>AI 环境守卫</span><span className="brand-tag">GUARD</span></div>
       <span className="topbar-divider" />
-      <span className="topbar-context">{nav.find(item => item.key === page)?.label ?? (page === 'shield' ? '防护设置' : '')}</span>
+      <span className="topbar-context">{nav.find(item => item.key === page)?.label ?? '防护设置'}</span>
       <div className="topbar-spacer" />
       {status ? <span className="topbar-health" data-tone={health.tone}><span className="status-dot" />{health.text}</span> : null}
       <button className="icon-button update-button" data-available={updateAvailable} aria-label="检查更新" title="检查 GitHub 更新" onClick={() => setUpdateOpen(true)}><Icon name="download" /></button>
@@ -118,11 +117,11 @@ export default function App() {
     <div className="shell-body">
       <nav className="rail" aria-label="主导航">
         <div className="rail-main">{nav.map((item, index) => <button key={item.key} className="rail-item" data-active={page === item.key} aria-current={page === item.key ? 'page' : undefined} aria-label={item.label} onClick={() => setPage(item.key)}><Icon name={item.icon} size={20} /><span>{item.label}<kbd>⌘{index + 1}</kbd></span></button>)}</div>
-        <button className="rail-item" data-active={page === 'shield'} aria-current={page === 'shield' ? 'page' : undefined} aria-label="防护设置" onClick={() => setPage('shield')}><Icon name="settings" size={20} /><span>防护设置<kbd>⌘5</kbd></span></button>
+        <button className="rail-item" data-active={page === 'shield'} aria-current={page === 'shield' ? 'page' : undefined} aria-label="防护设置" onClick={() => setPage('shield')}><Icon name="settings" size={20} /><span>防护设置<kbd>⌘4</kbd></span></button>
       </nav>
       <div className="shell-content">
         {loading ? <div className="loading-state"><BrandMark size={42} /><div className="skeleton skeleton-title" /><div className="skeleton skeleton-line" /></div> : fatal ? <div className="fatal"><Icon name="error" size={30} /><h1>无法连接本地守卫服务</h1><p>{fatal}</p><button className="btn btn-primary" onClick={() => window.location.reload()}>重新连接</button></div> : context ? <GuardContext.Provider value={context}>
-          <main className="main" tabIndex={-1}>{page === 'home' ? <HomePage /> : page === 'network' ? <NetworkPage /> : page === 'doctor' ? <DoctorPage /> : page === 'shield' ? <ShieldPage /> : <LogsPage />}</main>
+          <main className="main" tabIndex={-1}>{page === 'home' ? <HomePage /> : page === 'doctor' ? <DoctorPage /> : page === 'shield' ? <ShieldPage /> : <LogsPage />}</main>
         </GuardContext.Provider> : null}
       </div>
     </div>

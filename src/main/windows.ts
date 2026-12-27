@@ -7,22 +7,38 @@ import { delay } from '../shared/utils';
 
 const envNames = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'];
 const quote = (value: string): string => `'${value.replace(/'/g, "''")}'`;
-const removeAutoConfigUrl = `if($null -ne (Get-Item -Path $p).GetValue('AutoConfigUrl',$null)){Remove-ItemProperty -Path $p -Name AutoConfigUrl -ErrorAction Stop}`;
+const winApiType = `$src=@'
+using System;
+using System.Runtime.InteropServices;
+public static class AIGuardWinInet {
+  [DllImport("wininet.dll", SetLastError=true)] public static extern bool InternetSetOption(IntPtr hInternet, int dwOption, IntPtr lpBuffer, int dwBufferLength);
+  [DllImport("user32.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, int Msg, UIntPtr wParam, string lParam, int fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+}
+'@; if(-not ('AIGuardWinInet' -as [type])){Add-Type -TypeDefinition $src -ErrorAction Stop}`;
+const broadcastEnv = `$res=[UIntPtr]::Zero; $null=[AIGuardWinInet]::SendMessageTimeout([IntPtr]0xffff,0x001a,[UIntPtr]::Zero,'Environment',2,2000,[ref]$res)`;
 
 export class WindowsPlatform implements PlatformAdapter {
   readonly kind = 'win32' as const;
+  private readonly appInfoCache = new Map<AppKey, { at: number; info: LocalAppInfo }>();
   async getSystemStatus(config: GuardConfig): Promise<SystemStatus> {
     const result = await powershell(`$tz=(Get-TimeZone).Id; $c=(Get-Culture).Name; $g=(Get-WinHomeLocation).GeoId; $s=(Get-Service tzautoupdate -ErrorAction SilentlyContinue).StartType; Write-Output "$tz|$c|$g|$s"`);
     const [timezone = '', culture = '', geo = '', auto = ''] = result.stdout.split('|');
     return { timezone, culture, geoId: Number(geo) || null, expectedTimezone: config.expected.windowsTimezone, expectedCulture: config.expected.locale, expectedGeoId: config.expected.geoId, autoTimezone: Boolean(auto) && auto !== 'Disabled' };
   }
   async getAppInfo(key: AppKey, config: GuardConfig): Promise<LocalAppInfo> {
+    const cached = this.appInfoCache.get(key);
+    if (cached && Date.now() - cached.at < 5 * 60_000) return cached.info;
     const app = config.apps[key];
     const script = `$p=Get-AppxPackage -Name ${quote(app.packageName)} -ErrorAction SilentlyContinue | Sort-Object Version -Descending | Select-Object -First 1; if($p){$exe=Join-Path $p.InstallLocation ${quote(app.exeRelative)}; Write-Output ($p.Version.ToString()+'|'+$p.InstallLocation+'|'+$exe)}`;
     const result = await powershell(script, { allowNonZero: true });
-    if (!result.stdout) return { key, name: app.displayName, installed: false, version: '', path: '', executablePath: '', error: `未找到 ${app.displayName}（${app.packageName}）` };
-    const [version = '', installPath = '', executablePath = ''] = result.stdout.split('|');
-    return { key, name: app.displayName, installed: true, version, path: installPath, executablePath };
+    const info: LocalAppInfo = !result.stdout
+      ? { key, name: app.displayName, installed: false, version: '', path: '', executablePath: '', error: `未找到 ${app.displayName}（${app.packageName}）` }
+      : (() => {
+        const [version = '', installPath = '', executablePath = ''] = result.stdout.split('|');
+        return { key, name: app.displayName, installed: true, version, path: installPath, executablePath };
+      })();
+    if (info.installed) this.appInfoCache.set(key, { at: Date.now(), info });
+    return info;
   }
   async getProcesses(key: AppKey, config: GuardConfig): Promise<LocalProcess[]> {
     const app = config.apps[key];
@@ -30,13 +46,13 @@ export class WindowsPlatform implements PlatformAdapter {
     const result = await powershell(script, { allowNonZero: true });
     return result.stdout.split(/\r?\n/).flatMap(line => {
       const match = line.match(/^(\d+)\|(.*)$/);
-      return match ? [{ pid: Number(match[1]), command: match[2] }] : [];
+      return match && !match[2].includes('--type=') ? [{ pid: Number(match[1]), command: match[2] }] : [];
     });
   }
   async closeApp(key: AppKey, config: GuardConfig): Promise<void> {
     const processes = await this.getProcesses(key, config);
     for (const item of processes) await safeRun('taskkill.exe', ['/PID', String(item.pid), '/T', '/F']);
-    await delay(600);
+    for (let index = 0; index < 15 && (await this.getProcesses(key, config)).length; index++) await delay(300);
   }
   async launchApp(key: AppKey, config: GuardConfig, args: string[]): Promise<number | null> {
     const info = await this.getAppInfo(key, config);
@@ -64,22 +80,17 @@ public interface IApplicationActivationManager { [PreserveSig] int ActivateAppli
     }
     return { proxyEnabled, proxyServer, autoConfigUrl, bypass, env };
   }
-  async applyProxy(proxyUrl: string, pacUrl: string | null, bypass: string[]): Promise<void> {
-    const url = new URL(proxyUrl);
-    const server = `${url.hostname.replace(/^\[|\]$/g, '')}:${url.port}`;
-    const script = `$p='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'; Set-ItemProperty -Path $p -Name ProxyEnable -Value 1 -Type DWord; Set-ItemProperty -Path $p -Name ProxyServer -Value ${quote(server)}; Set-ItemProperty -Path $p -Name ProxyOverride -Value ${quote(bypass.join(';'))}; ${pacUrl ? `Set-ItemProperty -Path $p -Name AutoConfigUrl -Value ${quote(pacUrl)}` : removeAutoConfigUrl}`;
-    await powershell(script);
-  }
-  async restoreProxy(settings: SystemProxySettings): Promise<void> {
-    const envScript = this.envScript(envNames.map(name => [name, settings.env[name] ?? null]));
-    const script = `$p='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'; Set-ItemProperty -Path $p -Name ProxyEnable -Value ${settings.proxyEnabled ? 1 : 0} -Type DWord; Set-ItemProperty -Path $p -Name ProxyServer -Value ${quote(settings.proxyServer)}; Set-ItemProperty -Path $p -Name ProxyOverride -Value ${quote(settings.bypass.join(';'))}; ${settings.autoConfigUrl ? `Set-ItemProperty -Path $p -Name AutoConfigUrl -Value ${quote(settings.autoConfigUrl)}` : removeAutoConfigUrl}; ${envScript}`;
-    await powershell(script);
-  }
   private envScript(entries: Array<[string, string | null]>): string {
-    return entries.map(([name, value]) => `[Environment]::SetEnvironmentVariable(${quote(name)},${value ? quote(value) : '$null'},'User')`).join('; ');
+    const steps = entries.map(([name, value]) => {
+      const key = quote(name);
+      return value
+        ? `$cur=(Get-Item $ep -ErrorAction SilentlyContinue).GetValue(${key},$null); if($cur -cne ${quote(value)}){Set-ItemProperty -Path $ep -Name ${key} -Value ${quote(value)} -Type String; $changed=$true}`
+        : `if($null -ne (Get-Item $ep -ErrorAction SilentlyContinue).GetValue(${key},$null)){Remove-ItemProperty -Path $ep -Name ${key} -ErrorAction SilentlyContinue; $changed=$true}`;
+    });
+    return `$ep='HKCU:\\Environment'; $changed=$false; ${steps.join('; ')}; if($changed){${winApiType}; ${broadcastEnv}}`;
   }
   async setUserProxy(url: string | null, noProxy = 'localhost,127.0.0.1,::1'): Promise<void> {
-    await powershell(this.envScript(envNames.map(name => [name, name.toLowerCase() === 'no_proxy' && url ? noProxy : url])));
+    await powershell(this.envScript(envNames.map(name => [name, name.toLowerCase() === 'no_proxy' && url ? noProxy : url])), { timeout: 30000 });
   }
   async getLockStatus(guardEnabled: boolean): Promise<NetworkLockStatus> {
     const result = await powershell(`@(Get-NetFirewallRule -DisplayName 'AI Guard - *' -ErrorAction SilentlyContinue).Count`, { allowNonZero: true });

@@ -54,7 +54,7 @@ function createWindow(): void {
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'hidden',
     titleBarOverlay: process.platform === 'win32' ? { color: '#262727', symbolColor: '#cbcbc9', height: 38 } : false,
     icon: path.join(process.env.AIGUARD_RESOURCE_DIR ?? process.cwd(), 'assets', 'icon.png'),
-    webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true },
+    webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false },
   });
   mainWindow.once('ready-to-show', () => mainWindow?.show());
   mainWindow.on('close', event => {
@@ -73,7 +73,7 @@ function createTray(): void {
   tray.setToolTip('AI 环境守卫');
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: '打开 AI 环境守卫', click: showWindow },
-    { label: '立即巡检代理', click: () => { void service.invoke('proxy-ensure'); } },
+    { label: '检测代理连接', click: () => { void service.invoke('proxy-check'); } },
     { type: 'separator' },
     { label: '退出界面', click: () => { quitting = true; app.quit(); } },
   ]));
@@ -87,7 +87,7 @@ app.whenReady().then(() => {
   store = new Store(process.env.AIGUARD_HOME ?? app.getPath('userData'));
   migrateLegacy(store);
   service = new GuardService(store, createPlatform(), testMode);
-  updates = new UpdateService(app.getVersion(), process.platform === 'darwin' ? 'darwin' : 'win32', process.arch, store.root, testMode, progress => mainWindow?.webContents.send('update-progress', progress), () => service.routing.activeProxy(store.getConfig()));
+  updates = new UpdateService(app.getVersion(), process.platform === 'darwin' ? 'darwin' : 'win32', process.arch, store.root, testMode, progress => mainWindow?.webContents.send('update-progress', progress), () => service.proxyUrl());
   service.onBackground = ensureBackground;
   if (app.isPackaged && !testMode) app.setLoginItemSettings({ openAtLogin: true, openAsHidden: true });
   ensureBackground(); createTray(); createWindow();
